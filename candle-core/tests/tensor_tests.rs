@@ -2439,6 +2439,25 @@ mod copy_tests {
     }
 
 
+
+    #[test]
+    fn copy_strided_source_cpu() -> Result<()> {
+        // The source is a transposed view: strided, not contiguous.
+        let base = Tensor::from_vec(
+            (0..12).map(|i| i as f32).collect::<Vec<f32>>(),
+            (3, 4),
+            &Device::Cpu,
+        )?;
+        let src = base.transpose(0, 1)?;
+        let dst = Tensor::from_vec(vec![0.0f32; 12], (12,), &Device::Cpu)?;
+        dst.copy_(&src, 0)?;
+        let expected: Vec<f32> = (0..4)
+            .flat_map(|r| (0..3).map(move |c| c as f32 * 4.0 + r as f32))
+            .collect();
+        assert_eq!(dst.to_vec1::<f32>()?, expected);
+        Ok(())
+    }
+
     #[test]
     fn copy_dtype_mismatch_errors() -> Result<()> {
         let dst = Tensor::from_vec(vec![0u8; 4], (4,), &Device::Cpu)?;
@@ -2489,6 +2508,28 @@ mod copy_tests {
             Ok(())
         }
 
+
+
+        #[test]
+        fn copy_cuda_strided_source() -> Result<()> {
+            let device = device()?;
+            if device.is_cpu() {
+                return Ok(());
+            }
+            let base = Tensor::from_vec(
+                (0..12).map(|i| i as f32).collect::<Vec<f32>>(),
+                (3, 4),
+                &device,
+            )?;
+            let src = base.transpose(0, 1)?;
+            let dst = Tensor::from_vec(vec![0.0f32; 12], (12,), &device)?;
+            dst.copy_(&src, 0)?;
+            let expected: Vec<f32> = (0..4)
+                .flat_map(|r| (0..3).map(move |c| c as f32 * 4.0 + r as f32))
+                .collect();
+            assert_eq!(dst.to_vec1::<f32>()?, expected);
+            Ok(())
+        }
 
         #[test]
         fn copy_cross_device_errors() -> Result<()> {

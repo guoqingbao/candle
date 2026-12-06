@@ -634,49 +634,41 @@ impl Tensor {
                 DType::U8 | DType::F8E8M0 => Arc::new(OffloadBuffer::new(
                     storage.as_slice::<u8>()?,
                     self.dtype(),
-                    storage.device(),
                     self.device(),
                 )?),
                 DType::F8E4M3 => Arc::new(OffloadBuffer::new(
                     storage.as_slice::<float8::F8E4M3>()?,
                     self.dtype(),
-                    storage.device(),
                     self.device(),
                 )?),
                 DType::U32 => Arc::new(OffloadBuffer::new(
                     storage.as_slice::<u32>()?,
                     self.dtype(),
-                    storage.device(),
                     self.device(),
                 )?),
                 DType::F16 => Arc::new(OffloadBuffer::new(
                     storage.as_slice::<f16>()?,
                     self.dtype(),
-                    storage.device(),
                     self.device(),
                 )?),
                 DType::BF16 => Arc::new(OffloadBuffer::new(
                     storage.as_slice::<bf16>()?,
                     self.dtype(),
-                    storage.device(),
                     self.device(),
                 )?),
                 DType::F32 => Arc::new(OffloadBuffer::new(
                     storage.as_slice::<f32>()?,
                     self.dtype(),
-                    storage.device(),
                     self.device(),
                 )?),
                 DType::I64 => Arc::new(OffloadBuffer::new(
                     storage.as_slice::<i64>()?,
                     self.dtype(),
-                    storage.device(),
                     self.device(),
                 )?),
                 DType::F64 => Arc::new(OffloadBuffer::new(
                     storage.as_slice::<f64>()?,
                     self.dtype(),
-                    storage.device(),
                     self.device(),
                 )?),
                 _ => {

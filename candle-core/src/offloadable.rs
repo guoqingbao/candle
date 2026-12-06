@@ -7,7 +7,6 @@
 // inference.
 
 #[cfg(feature = "cuda")]
-use crate::cpu_backend::CpuDevice;
 #[cfg(feature = "cuda")]
 use crate::cuda::cudarc::driver::{result, DevicePtr, DeviceRepr};
 #[cfg(feature = "cuda")]
@@ -23,7 +22,6 @@ use half::{bf16, f16};
 pub struct OffloadBuffer {
     ptr_host: *mut core::ffi::c_void,
     len: usize,
-    pub cpu_device: CpuDevice,
     pub from_device: crate::Device,
     dtype: DType,
 }
@@ -131,12 +129,7 @@ pub fn storage_from_buffer<T: WithDType + DeviceRepr>(
 #[cfg(feature = "cuda")]
 #[allow(unused_assignments)]
 impl OffloadBuffer {
-    pub fn new<T: WithDType>(
-        src: &[T],
-        dtype: DType,
-        cpu_device: &CpuDevice,
-        from_device: &Device,
-    ) -> Result<Self> {
+    pub fn new<T: WithDType>(src: &[T], dtype: DType, from_device: &Device) -> Result<Self> {
         let size = std::mem::size_of_val(src);
         let mut ptr_host = std::ptr::null_mut();
         unsafe {
@@ -147,7 +140,6 @@ impl OffloadBuffer {
             ptr_host,
             dtype,
             len: src.len(),
-            cpu_device: cpu_device.clone(),
             from_device: from_device.clone(),
         })
     }

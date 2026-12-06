@@ -74,6 +74,7 @@ pub mod metal_backend;
 mod mkl;
 pub mod nditer;
 pub mod npy;
+mod offloadable;
 pub mod op;
 pub mod pickle;
 pub mod quantized;

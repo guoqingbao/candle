@@ -2285,3 +2285,143 @@ fn allocates_twice_when_transferring_to_same_device() -> Result<()> {
     assert_ne!(id1, id2);
     Ok(())
 }
+
+#[cfg(feature = "cuda")]
+mod offload_tests {
+    use candle_core::cpu_backend::CpuStorage;
+
+    use candle_core::{Device, Result, Tensor};
+
+    fn cuda_device() -> Result<Device> {
+        let count = cudarc::driver::safe::CudaContext::device_count()
+            .map_err(candle_core::cuda::CudaError::from)?;
+        if count < 1 {
+            return Err(candle_core::Error::Msg(
+                "no cuda device available".to_string(),
+            ));
+        }
+        Device::new_cuda(0)
+    }
+
+    #[test]
+    fn offload_reload_round_trip_f32() -> Result<()> {
+        let device = cuda_device()?;
+        let data: Vec<f32> = (0..1024).map(|i| i as f32 * 0.5 - 256.0).collect();
+        let t = Tensor::from_vec(data.clone(), (1024,), &device)?;
+        let reloaded = t.offload()?.reload()?;
+        assert_eq!(
+            reloaded.to_vec1::<f32>()?,
+            data,
+            "f32 round trip must be byte-identical"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn offload_reload_round_trip_f16() -> Result<()> {
+        let device = cuda_device()?;
+        let data: Vec<half::f16> = (0..1024).map(|i| half::f16::from_f32(i as f32)).collect();
+        let t = Tensor::from_vec(data.clone(), (1024,), &device)?;
+        let reloaded = t.offload()?.reload()?;
+        assert_eq!(
+            reloaded.to_vec1::<half::f16>()?,
+            data,
+            "f16 round trip must be byte-identical"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn offload_reload_round_trip_bf16() -> Result<()> {
+        let device = cuda_device()?;
+        let data: Vec<half::bf16> = (0..1024).map(|i| half::bf16::from_f32(i as f32)).collect();
+        let t = Tensor::from_vec(data.clone(), (1024,), &device)?;
+        let reloaded = t.offload()?.reload()?;
+        assert_eq!(
+            reloaded.to_vec1::<half::bf16>()?,
+            data,
+            "bf16 round trip must be byte-identical"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn offload_reload_round_trip_u8() -> Result<()> {
+        let device = cuda_device()?;
+        let data: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+        let t = Tensor::from_vec(data.clone(), (1024,), &device)?;
+        let reloaded = t.offload()?.reload()?;
+        assert_eq!(
+            reloaded.to_vec1::<u8>()?,
+            data,
+            "u8 round trip must be byte-identical"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn offload_keeps_metadata_and_placeholder() -> Result<()> {
+        let device = cuda_device()?;
+        let t = Tensor::from_vec((0..64).collect::<Vec<i64>>(), (8, 8), &device)?;
+        let offloaded = t.offload()?;
+        assert_eq!(offloaded.shape(), t.shape());
+        assert_eq!(offloaded.dtype(), t.dtype());
+        match (offloaded.device(), t.device()) {
+            (Device::Cuda(a), Device::Cuda(b)) => assert_eq!(a.id(), b.id()),
+            _ => panic!("expected cuda devices"),
+        }
+        match &*offloaded.storage_and_layout().0 {
+            candle_core::Storage::Cpu(CpuStorage::I64(v)) => assert_eq!(v.len(), 1),
+            _ => panic!("offloaded tensor must hold a one-element cpu placeholder"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn offload_twice_reuses_pinned_buffer() -> Result<()> {
+        let device = cuda_device()?;
+        let t = Tensor::from_vec(
+            (0..64).map(|i| i as f32).collect::<Vec<f32>>(),
+            (64,),
+            &device,
+        )?;
+        let first = t.offload()?;
+        let second = first.offload()?;
+        // The second offload must not copy the data again: it reuses the
+        // pinned buffer and only replaces the placeholder storage.
+        match &*second.storage_and_layout().0 {
+            candle_core::Storage::Cpu(CpuStorage::F32(v)) => assert_eq!(v.len(), 1),
+            _ => panic!("expected cpu placeholder storage"),
+        }
+        let reloaded = second.reload()?;
+        assert_eq!(reloaded.to_vec1::<f32>()?, t.to_vec1::<f32>()?);
+        Ok(())
+    }
+
+    #[test]
+    fn reload_without_offload_panics() {
+        let device = cuda_device().unwrap();
+        let t = Tensor::from_vec(vec![1.0f32, 2.0, 3.0], (3,), &device).unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| t.reload()));
+        assert!(
+            result.is_err(),
+            "reload must panic when the tensor was never offloaded"
+        );
+    }
+
+    #[test]
+    fn offload_cpu_tensor() -> Result<()> {
+        // Initialize the driver: pinned allocation requires it.
+        let _ = cuda_device()?;
+        let cpu = Device::Cpu;
+        let t = Tensor::from_vec(vec![1.0f32, 2.0, 3.0], (3,), &cpu)?;
+        let offloaded = t.offload()?;
+        // A cpu tensor keeps its cpu storage lineage: the placeholder is a
+        // one-element cpu storage of the same dtype.
+        match &*offloaded.storage_and_layout().0 {
+            candle_core::Storage::Cpu(CpuStorage::F32(v)) => assert_eq!(v.len(), 1),
+            _ => panic!("expected cpu placeholder storage"),
+        }
+        Ok(())
+    }
+}

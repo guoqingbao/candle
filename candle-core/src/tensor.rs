@@ -1,6 +1,7 @@
 //! Tensors are N-dimensional matrixes of elements using a single data type.
 #![allow(clippy::redundant_closure_call)]
 use crate::backend::{BackendDevice, BackendStorage};
+use crate::offloadable::OffloadBuffer;
 use crate::op::{BackpropOp, BinaryOp, CmpOp, Op, ReduceOp, UnaryOp};
 use crate::scalar::TensorOrScalar;
 use crate::shape::{Dim, Dims, ShapeWithOneHole};
@@ -42,6 +43,8 @@ pub struct Tensor_ {
     is_variable: bool,
     dtype: DType,
     device: Device,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    cpu_offload_buffer: Option<Arc<OffloadBuffer>>,
 }
 
 impl AsRef<Tensor> for Tensor {
@@ -174,6 +177,7 @@ pub(crate) fn from_storage<S: Into<Shape>>(
         is_variable,
         dtype,
         device,
+        cpu_offload_buffer: None,
     };
     Tensor(Arc::new(tensor_))
 }
@@ -608,6 +612,127 @@ impl Tensor {
     ) -> Tensor {
         from_storage(storage, shape, op, is_variable)
     }
+    /// Moves the tensor data to a pinned CPU buffer and replaces the storage
+    /// with a placeholder, so that the accelerator memory can be released
+    /// while the data stays readily available for a fast reload.
+    ///
+    /// Calling this on an already-offloaded tensor reuses the existing pinned
+    /// buffer.
+    #[cfg(feature = "cuda")]
+    pub fn offload(&self) -> Result<Tensor> {
+        use crate::cpu_backend::CpuDevice;
+        use half::{bf16, f16};
+        let cpu_buffer = if let Some(buffer) = &self.cpu_offload_buffer {
+            buffer.clone()
+        } else {
+            let storage = match &*self.storage() {
+                Storage::Cpu(storage) => storage.clone(),
+                Storage::Cuda(storage) => storage.to_cpu_storage()?,
+                Storage::Metal(storage) => storage.to_cpu_storage()?,
+            };
+            let buffer = match self.dtype() {
+                DType::U8 | DType::F8E8M0 => Arc::new(OffloadBuffer::new(
+                    storage.as_slice::<u8>()?,
+                    self.dtype(),
+                    storage.device(),
+                    self.device(),
+                )?),
+                DType::F8E4M3 => Arc::new(OffloadBuffer::new(
+                    storage.as_slice::<float8::F8E4M3>()?,
+                    self.dtype(),
+                    storage.device(),
+                    self.device(),
+                )?),
+                DType::U32 => Arc::new(OffloadBuffer::new(
+                    storage.as_slice::<u32>()?,
+                    self.dtype(),
+                    storage.device(),
+                    self.device(),
+                )?),
+                DType::F16 => Arc::new(OffloadBuffer::new(
+                    storage.as_slice::<f16>()?,
+                    self.dtype(),
+                    storage.device(),
+                    self.device(),
+                )?),
+                DType::BF16 => Arc::new(OffloadBuffer::new(
+                    storage.as_slice::<bf16>()?,
+                    self.dtype(),
+                    storage.device(),
+                    self.device(),
+                )?),
+                DType::F32 => Arc::new(OffloadBuffer::new(
+                    storage.as_slice::<f32>()?,
+                    self.dtype(),
+                    storage.device(),
+                    self.device(),
+                )?),
+                DType::I64 => Arc::new(OffloadBuffer::new(
+                    storage.as_slice::<i64>()?,
+                    self.dtype(),
+                    storage.device(),
+                    self.device(),
+                )?),
+                DType::F64 => Arc::new(OffloadBuffer::new(
+                    storage.as_slice::<f64>()?,
+                    self.dtype(),
+                    storage.device(),
+                    self.device(),
+                )?),
+                _ => {
+                    return Err(Error::Msg(format!(
+                        "unsupported dtype for tensor offloading: {:?}",
+                        self.dtype()
+                    )))
+                }
+            };
+            buffer
+        };
+
+        let dtype = self.dtype();
+        //placeholder storage
+        let sp: Shape = (1,).into();
+        let storage = unsafe { CpuDevice.alloc_uninit(&sp, dtype)? };
+        let device = self.device().clone();
+        let tensor_ = Tensor_ {
+            id: self.id(),
+            storage: Arc::new(RwLock::new(Storage::Cpu(storage))),
+            layout: self.layout().clone(),
+            op: BackpropOp::none(),
+            is_variable: self.is_variable(),
+            dtype,
+            device,
+            cpu_offload_buffer: Some(cpu_buffer),
+        };
+        Ok(Tensor(Arc::new(tensor_)))
+    }
+
+    /// Copies the pinned CPU data back to the tensor's original device.
+    ///
+    /// The tensor must have been offloaded first.
+    #[cfg(feature = "cuda")]
+    pub fn reload(&self) -> Result<Tensor> {
+        let cpu_buffer = match self.cpu_offload_buffer.clone() {
+            Some(buffer) => buffer,
+            None => panic!(
+                "missing cpu buffer, the tensor should be offloaded first before calling reload!"
+            ),
+        };
+
+        let dtype = self.dtype();
+        let device = self.device().clone();
+        let tensor_ = Tensor_ {
+            id: self.id(),
+            storage: Arc::new(RwLock::new(cpu_buffer.reload()?)),
+            layout: self.layout().clone(),
+            op: BackpropOp::none(),
+            is_variable: self.is_variable(),
+            dtype,
+            device,
+            cpu_offload_buffer: Some(cpu_buffer),
+        };
+        Ok(Tensor(Arc::new(tensor_)))
+    }
 
     // TODO: Also make an inplace version or a pre-allocated? This could be tricky
     // if this can create cycles in the compute graph.
@@ -913,6 +1038,7 @@ impl Tensor {
                 is_variable: false,
                 dtype: self.dtype,
                 device: self.device.clone(),
+                cpu_offload_buffer: None,
             };
             Ok(Tensor(Arc::new(tensor_)))
         }
@@ -2311,6 +2437,7 @@ impl Tensor {
             is_variable: false,
             dtype: self.dtype,
             device: self.device.clone(),
+            cpu_offload_buffer: None,
         };
         Ok(Tensor(Arc::new(tensor_)))
     }
@@ -2347,6 +2474,7 @@ impl Tensor {
             is_variable: false,
             dtype: self.dtype,
             device: self.device.clone(),
+            cpu_offload_buffer: None,
         };
         Ok(Tensor(Arc::new(tensor_)))
     }
@@ -2373,6 +2501,7 @@ impl Tensor {
             is_variable: false,
             dtype: self.dtype,
             device: self.device.clone(),
+            cpu_offload_buffer: None,
         };
         Ok(Tensor(Arc::new(tensor_)))
     }
@@ -2393,6 +2522,7 @@ impl Tensor {
                 is_variable: false,
                 dtype: self.dtype,
                 device: self.device.clone(),
+                cpu_offload_buffer: None,
             };
             Tensor(Arc::new(tensor_))
         }
@@ -2435,6 +2565,7 @@ impl Tensor {
                 is_variable: false,
                 dtype: self.dtype,
                 device: device.clone(),
+                cpu_offload_buffer: None,
             };
             Ok(Tensor(Arc::new(tensor_)))
         }
@@ -2465,6 +2596,7 @@ impl Tensor {
             is_variable: false,
             dtype: self.dtype,
             device: self.device.clone(),
+            cpu_offload_buffer: None,
         };
         Ok(Tensor(Arc::new(tensor_)))
     }
@@ -2574,6 +2706,7 @@ impl Tensor {
                 is_variable: false,
                 dtype: self.dtype,
                 device: self.device.clone(),
+                cpu_offload_buffer: None,
             };
             Ok(Tensor(Arc::new(tensor_)))
         } else {
@@ -2615,6 +2748,7 @@ impl Tensor {
                 is_variable: false,
                 dtype: self.dtype,
                 device: self.device.clone(),
+                cpu_offload_buffer: None,
             };
             Ok(Tensor(Arc::new(tensor_)))
         } else {
@@ -2653,6 +2787,7 @@ impl Tensor {
             is_variable: false,
             dtype: self.dtype,
             device: self.device.clone(),
+            cpu_offload_buffer: None,
         };
         Ok(Tensor(Arc::new(tensor_)))
     }
@@ -3007,6 +3142,7 @@ impl Tensor {
             is_variable: false,
             dtype: self.dtype,
             device: self.device.clone(),
+            cpu_offload_buffer: None,
         };
         Ok(Tensor(Arc::new(tensor_)))
     }

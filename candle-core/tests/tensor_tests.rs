@@ -2438,8 +2438,6 @@ mod copy_tests {
         Ok(())
     }
 
-
-
     #[test]
     fn copy_strided_source_cpu() -> Result<()> {
         // The source is a transposed view: strided, not contiguous.
@@ -2508,8 +2506,6 @@ mod copy_tests {
             Ok(())
         }
 
-
-
         #[test]
         fn copy_cuda_strided_source() -> Result<()> {
             let device = device()?;
@@ -2546,5 +2542,71 @@ mod copy_tests {
             );
             Ok(())
         }
+    }
+}
+
+#[cfg(feature = "cuda")]
+mod reduce_empty_tests {
+    use candle_core::{Device, Result, Tensor};
+
+    fn cuda_device() -> Result<Device> {
+        let count = cudarc::driver::safe::CudaContext::device_count()
+            .map_err(candle_core::cuda::CudaError::from)?;
+        if count < 1 {
+            return Ok(Device::Cpu);
+        }
+        Device::new_cuda(0)
+    }
+
+    #[test]
+    fn sum_all_of_empty_cuda() -> Result<()> {
+        let device = cuda_device()?;
+        if device.is_cpu() {
+            return Ok(());
+        }
+        let t = Tensor::zeros((0, 4), candle_core::DType::F32, &device)?;
+        let sum = t.sum_all()?;
+        assert_eq!(sum.to_scalar::<f32>()?, 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn sum_to_empty_output_cuda() -> Result<()> {
+        let device = cuda_device()?;
+        if device.is_cpu() {
+            return Ok(());
+        }
+        // Reducing the non-empty dim of a (0, 4) tensor yields an empty
+        // output: dst_el == 0 must allocate empty storage, not divide by
+        // zero.
+        let t = Tensor::zeros((0, 4), candle_core::DType::F32, &device)?;
+        let sum = t.sum((1,))?;
+        assert_eq!(sum.dims(), [0]);
+        Ok(())
+    }
+
+    #[test]
+    fn argmax_of_empty_errors_cuda() -> Result<()> {
+        let device = cuda_device()?;
+        if device.is_cpu() {
+            return Ok(());
+        }
+        // min/max/arg* reject empty inputs; the guard now runs before the
+        // per-block division, so this errors instead of panicking.
+        let t = Tensor::zeros((0, 4), candle_core::DType::F32, &device)?;
+        let err = t.argmax(1).unwrap_err();
+        assert!(err.to_string().contains("empty"), "unexpected error: {err}");
+        Ok(())
+    }
+
+    #[test]
+    fn non_empty_sum_still_correct_cuda() -> Result<()> {
+        let device = cuda_device()?;
+        if device.is_cpu() {
+            return Ok(());
+        }
+        let t = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], (4,), &device)?;
+        assert_eq!(t.sum_all()?.to_scalar::<f32>()?, 10.0);
+        Ok(())
     }
 }

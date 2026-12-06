@@ -2425,3 +2425,85 @@ mod offload_tests {
         Ok(())
     }
 }
+
+mod copy_tests {
+    use candle_core::{Device, Result, Tensor};
+
+    #[test]
+    fn copy_contiguous_cpu() -> Result<()> {
+        let dst = Tensor::from_vec(vec![0.0f32; 6], (6,), &Device::Cpu)?;
+        let src = Tensor::from_vec(vec![1.0f32, 2.0, 3.0], (3,), &Device::Cpu)?;
+        dst.copy_(&src, 2)?;
+        assert_eq!(dst.to_vec1::<f32>()?, vec![0.0, 0.0, 1.0, 2.0, 3.0, 0.0]);
+        Ok(())
+    }
+
+
+    #[test]
+    fn copy_dtype_mismatch_errors() -> Result<()> {
+        let dst = Tensor::from_vec(vec![0u8; 4], (4,), &Device::Cpu)?;
+        let src = Tensor::from_vec(vec![1i64, 2], (2,), &Device::Cpu)?;
+        let err = dst.copy_(&src, 0).unwrap_err();
+        assert!(
+            err.to_string().contains("dtype mismatch in copy_"),
+            "unexpected error: {err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn copy_too_small_dst_errors() -> Result<()> {
+        let dst = Tensor::from_vec(vec![0.0f32; 2], (2,), &Device::Cpu)?;
+        let src = Tensor::from_vec(vec![1.0f32, 2.0, 3.0], (3,), &Device::Cpu)?;
+        let err = dst.copy_(&src, 0).unwrap_err();
+        assert!(
+            err.to_string().contains("smaller"),
+            "unexpected error: {err}"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    mod cuda {
+        use super::*;
+
+        fn device() -> Result<Device> {
+            let count = cudarc::driver::safe::CudaContext::device_count()
+                .map_err(candle_core::cuda::CudaError::from)?;
+            if count < 1 {
+                return Ok(Device::Cpu);
+            }
+            Device::new_cuda(0)
+        }
+
+        #[test]
+        fn copy_cuda_contiguous() -> Result<()> {
+            let device = device()?;
+            if device.is_cpu() {
+                return Ok(());
+            }
+            let dst = Tensor::from_vec(vec![0.0f32; 6], (6,), &device)?;
+            let src = Tensor::from_vec(vec![1.0f32, 2.0, 3.0], (3,), &device)?;
+            dst.copy_(&src, 2)?;
+            assert_eq!(dst.to_vec1::<f32>()?, vec![0.0, 0.0, 1.0, 2.0, 3.0, 0.0]);
+            Ok(())
+        }
+
+
+        #[test]
+        fn copy_cross_device_errors() -> Result<()> {
+            let device = device()?;
+            if device.is_cpu() {
+                return Ok(());
+            }
+            let dst = Tensor::from_vec(vec![0.0f32; 4], (4,), &Device::Cpu)?;
+            let src = Tensor::from_vec(vec![1.0f32, 2.0], (2,), &device)?;
+            let err = dst.copy_(&src, 0).unwrap_err();
+            assert!(
+                err.to_string().contains("device mismatch in copy"),
+                "unexpected error: {err}"
+            );
+            Ok(())
+        }
+    }
+}

@@ -222,6 +222,34 @@ impl Tensor {
         self.const_set(crate::scalar::Scalar::one(self.dtype()))
     }
 
+    /// Copy the data of `src` into this tensor, starting at element
+    /// `dst_offset`.
+    ///
+    /// The source must have the same dtype and no more elements than
+    /// this tensor. The copy is in-place: this tensor's storage is
+    /// updated and its layout is unchanged.
+    pub fn copy_(&self, src: &Self, dst_offset: usize) -> Result<()> {
+        if self.dtype() != src.dtype() {
+            Err(Error::DTypeMismatchBinaryOp {
+                lhs: self.dtype(),
+                rhs: src.dtype(),
+                op: "copy_",
+            }
+            .bt())?
+        }
+
+        if self.elem_count() < src.elem_count() {
+            Err(
+                Error::Msg("Dst tensor size must not be smaller than the src tensor.".to_string())
+                    .bt(),
+            )?
+        }
+
+        let mut storage = self.storage_mut();
+        src.storage()
+            .copy_strided_src(&mut storage, dst_offset, src.layout())
+    }
+
     /// Creates a new tensor filled with ones with same shape, dtype, and device as the other tensor.
     ///
     /// ```rust

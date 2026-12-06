@@ -55,6 +55,68 @@ pub struct ModuleStore {
     mdls: [Option<Arc<cudarc::driver::CudaModule>>; kernels::ALL_IDS.len()],
 }
 
+/// Persistent cuBLAS workspace allocated with `cuMemAlloc` (outside any memory
+/// pool / stream-ordered allocator).
+///
+/// Without a user-provided workspace, cuBLAS allocates its internal workspace
+/// lazily via stream-ordered allocation. When that first happens *during CUDA
+/// graph capture*, the workspace becomes a graph-owned memory node whose
+/// address is cached in the cuBLAS handle and baked into every subsequently
+/// captured graph. With `AUTO_FREE_ON_LAUNCH` graph pools the address is
+/// recycled once the owning graph replays, so workspace-writing kernels (e.g.
+/// split-K `dot_kernel`) corrupt unrelated tensors on replay.
+///
+/// Setting a stable workspace up front (per handle/stream) avoids any
+/// workspace allocation during capture. This mirrors what PyTorch does for
+/// CUDA graph support.
+struct BlasWorkspace {
+    ptr: cudarc::driver::sys::CUdeviceptr,
+    size: usize,
+}
+
+// The workspace is a plain device allocation shared by all clones of the
+// device; it is only read/written by cuBLAS on the device's own stream.
+unsafe impl Send for BlasWorkspace {}
+unsafe impl Sync for BlasWorkspace {}
+
+impl BlasWorkspace {
+    /// 32 MiB matches the upper range of common cuBLAS workspace configs and
+    /// is large enough for split-K reductions used by skinny decode matmuls.
+    const SIZE: usize = 32 * 1024 * 1024;
+
+    fn new(context: &cudarc::driver::CudaContext) -> Result<Self> {
+        use cudarc::driver::result;
+        context.bind_to_thread().w()?;
+        let ptr = unsafe { result::malloc_sync(Self::SIZE) }.w()?;
+        Ok(Self {
+            ptr,
+            size: Self::SIZE,
+        })
+    }
+
+    fn attach(&self, blas: &cudarc::cublas::CudaBlas) -> Result<()> {
+        let status = unsafe {
+            cudarc::cublas::sys::cublasSetWorkspace_v2(
+                *blas.handle(),
+                self.ptr as *mut core::ffi::c_void,
+                self.size,
+            )
+        };
+        if status != cudarc::cublas::sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+            return Err(CudaError::BlasWorkspace(status)).w();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for BlasWorkspace {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = cudarc::driver::result::free_sync(self.ptr);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct CudaDevice {
     id: DeviceId,
@@ -63,6 +125,11 @@ pub struct CudaDevice {
     custom_modules: Arc<std::sync::RwLock<HashMap<String, Arc<cudarc::driver::CudaModule>>>>,
     stream: Arc<cudarc::driver::CudaStream>,
     pub(crate) blas: Arc<cudarc::cublas::CudaBlas>,
+    // Lifetime anchor only: the cuBLAS handle is pointed at this workspace
+    // once in from_context_and_stream and never recreated, so the buffer
+    // must stay allocated for the device's whole life (it backs captured
+    // graphs). Held for its Drop side effect, not read for its value.
+    _blas_workspace: Arc<BlasWorkspace>,
     curand: Arc<Mutex<CudaRng>>,
     seed_value: Arc<RwLock<u64>>,
 }
@@ -373,6 +440,8 @@ impl CudaDevice {
         stream: Arc<cudarc::driver::CudaStream>,
     ) -> Result<Self> {
         let blas = cudarc::cublas::CudaBlas::new(stream.clone()).w()?;
+        let blas_workspace = BlasWorkspace::new(&context)?;
+        blas_workspace.attach(&blas)?;
         let curand = cudarc::curand::CudaRng::new(299792458, stream.clone()).w()?;
         let module_store = ModuleStore {
             mdls: [const { None }; kernels::ALL_IDS.len()],
@@ -382,6 +451,7 @@ impl CudaDevice {
             context,
             stream,
             blas: Arc::new(blas),
+            _blas_workspace: Arc::new(blas_workspace),
             curand: Arc::new(Mutex::new(CudaRng(curand))),
             modules: Arc::new(std::sync::RwLock::new(module_store)),
             custom_modules: Arc::new(std::sync::RwLock::new(HashMap::new())),

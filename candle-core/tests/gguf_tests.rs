@@ -134,3 +134,71 @@ fn rejects_string_length_above_remaining_file_bytes() {
     pad(&mut buf, 64);
     assert_rejects(buf, "string length");
 }
+
+// Build a minimal GGUF v3 file holding one Q4_0 tensor "w" of shape (4, 32).
+fn gguf_with_q4_0() -> Vec<u8> {
+    let mut buf = header(1, 0);
+    // Tensor info: name "w".
+    buf.extend_from_slice(&1u64.to_le_bytes());
+    buf.push(b'w');
+    // n_dimensions = 2, dims stored reversed: [32, 4].
+    buf.extend_from_slice(&2u32.to_le_bytes());
+    buf.extend_from_slice(&32u64.to_le_bytes());
+    buf.extend_from_slice(&4u64.to_le_bytes());
+    // ggml_dtype = Q4_0 (2), offset = 0.
+    buf.extend_from_slice(&2u32.to_le_bytes());
+    buf.extend_from_slice(&0u64.to_le_bytes());
+    // Pad the header up to the default alignment (32) so tensor_data_offset is
+    // deterministic, then append 4 Q4_0 blocks (72 bytes) of known data.
+    let data_start = buf.len().div_ceil(32) * 32;
+    buf.resize(data_start, 0);
+    for block in 0..4usize {
+        // d = f16 (2 bytes), qs = 16 bytes.
+        buf.extend_from_slice(&((block + 1) as u16 * 0x3c00).to_le_bytes()); // f16 (block+1)
+        buf.extend_from_slice(&[(block as u8) * 16 + 1; 16]);
+    }
+    buf
+}
+
+#[test]
+fn read_shard_world_size_one_is_full_tensor() {
+    let mut file = gguf_with_q4_0();
+    let content = Content::read(&mut std::io::Cursor::new(file.clone())).expect("parse");
+    let mut cursor = std::io::Cursor::new(file.clone());
+    let full = content
+        .tensor(&mut cursor, "w", &Device::Cpu)
+        .expect("full tensor");
+    let mut cursor = std::io::Cursor::new(file.clone());
+    let shard = content
+        .tensor_shard(&mut cursor, "w", 0, 0, 1, &Device::Cpu)
+        .expect("tensor_shard");
+    let shard = shard.expect("world_size 1 must return the full tensor");
+    assert_eq!(shard.data().expect("shard bytes"), full.data().expect("full bytes"));
+}
+
+#[test]
+fn read_shard_splits_rows() {
+    let mut file = gguf_with_q4_0();
+    let content = Content::read(&mut std::io::Cursor::new(file.clone())).expect("parse");
+    // Shape (4, 32); shard dim 0 into 2 -> each (2, 32) = 2 Q4_0 blocks = 36 bytes.
+    let mut cursor = std::io::Cursor::new(file.clone());
+    let rank0 = content
+        .tensor_shard(&mut cursor, "w", 0, 0, 2, &Device::Cpu)
+        .expect("rank 0")
+        .expect("block-aligned shard");
+    let mut cursor = std::io::Cursor::new(file.clone());
+    let rank1 = content
+        .tensor_shard(&mut cursor, "w", 0, 1, 2, &Device::Cpu)
+        .expect("rank 1")
+        .expect("block-aligned shard");
+    assert_eq!(rank0.shape().dims(), [2, 32]);
+    assert_eq!(rank1.shape().dims(), [2, 32]);
+    // The two shards' raw bytes concatenate back to the full tensor's bytes.
+    let full_bytes = {
+        let mut c = std::io::Cursor::new(file);
+        content.tensor(&mut c, "w", &Device::Cpu).expect("full").data().expect("bytes").to_vec()
+    };
+    let mut joined = rank0.data().expect("rank0 bytes").to_vec();
+    joined.extend_from_slice(&rank1.data().expect("rank1 bytes"));
+    assert_eq!(joined, full_bytes);
+}

@@ -2,7 +2,8 @@ use crate::backend::{BackendDevice, BackendStorage};
 use crate::{CpuStorage, CpuStorageRef, DType, Layout, Result, Shape};
 pub use candle_kernels as kernels;
 pub use cudarc;
-use cudarc::driver::CudaFunction;
+use cudarc::cublas::sys::{cublasSetWorkspace_v2, cublasStatus_t};
+use cudarc::driver::{result, CudaFunction};
 use float8::F8E4M3;
 use half::{bf16, f16};
 use std::any::{Any, TypeId};
@@ -85,7 +86,6 @@ impl BlasWorkspace {
     const SIZE: usize = 32 * 1024 * 1024;
 
     fn new(context: &cudarc::driver::CudaContext) -> Result<Self> {
-        use cudarc::driver::result;
         context.bind_to_thread().w()?;
         let ptr = unsafe { result::malloc_sync(Self::SIZE) }.w()?;
         Ok(Self {
@@ -96,13 +96,13 @@ impl BlasWorkspace {
 
     fn attach(&self, blas: &cudarc::cublas::CudaBlas) -> Result<()> {
         let status = unsafe {
-            cudarc::cublas::sys::cublasSetWorkspace_v2(
+            cublasSetWorkspace_v2(
                 *blas.handle(),
                 self.ptr as *mut core::ffi::c_void,
                 self.size,
             )
         };
-        if status != cudarc::cublas::sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+        if status != cublasStatus_t::CUBLAS_STATUS_SUCCESS {
             return Err(CudaError::BlasWorkspace(status)).w();
         }
         Ok(())
@@ -112,7 +112,7 @@ impl BlasWorkspace {
 impl Drop for BlasWorkspace {
     fn drop(&mut self) {
         unsafe {
-            let _ = cudarc::driver::result::free_sync(self.ptr);
+            let _ = result::free_sync(self.ptr);
         }
     }
 }
@@ -125,11 +125,11 @@ pub struct CudaDevice {
     custom_modules: Arc<std::sync::RwLock<HashMap<String, Arc<cudarc::driver::CudaModule>>>>,
     stream: Arc<cudarc::driver::CudaStream>,
     pub(crate) blas: Arc<cudarc::cublas::CudaBlas>,
-    // Lifetime anchor only: the cuBLAS handle is pointed at this workspace
-    // once in from_context_and_stream and never recreated, so the buffer
-    // must stay allocated for the device's whole life (it backs captured
-    // graphs). Held for its Drop side effect, not read for its value.
-    _blas_workspace: Arc<BlasWorkspace>,
+    // The cuBLAS handle is pointed at this persistent workspace once at
+    // construction and never recreated, so the workspace must stay allocated
+    // for the device's whole life (it backs captured graphs). It is held here
+    // for its Drop side effect; the handle itself is what is read.
+    blas_workspace: Arc<BlasWorkspace>,
     curand: Arc<Mutex<CudaRng>>,
     seed_value: Arc<RwLock<u64>>,
 }
@@ -451,7 +451,7 @@ impl CudaDevice {
             context,
             stream,
             blas: Arc::new(blas),
-            _blas_workspace: Arc::new(blas_workspace),
+            blas_workspace: Arc::new(blas_workspace),
             curand: Arc::new(Mutex::new(CudaRng(curand))),
             modules: Arc::new(std::sync::RwLock::new(module_store)),
             custom_modules: Arc::new(std::sync::RwLock::new(HashMap::new())),

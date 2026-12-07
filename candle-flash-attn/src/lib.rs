@@ -735,6 +735,17 @@ impl FlashAttnVarLen {
         // merge the partial results through the lse/o accumulators. This
         // improves SM utilization for small-batch decode with long contexts.
         let num_splits = self.num_splits.unwrap_or(1);
+        if num_splits > 1 && total_q != batch_size * self.max_seqlen_q {
+            // The split-KV combine kernel indexes the output by (split, batch,
+            // head, max_seqlen_q), which is only in-bounds when every sequence
+            // has the full max_seqlen_q queries. Ragged varlen + split-KV would
+            // write past the end of the output buffer.
+            candle::bail!(
+                "split-KV (num_splits={num_splits}) requires uniform query lengths; \
+                 got total_q={total_q} for batch {batch_size} x max_seqlen_q {}",
+                self.max_seqlen_q
+            );
+        }
         let lseaccum = if num_splits > 1 {
             Some(dev.alloc_zeros::<f32>(num_splits * batch_size * num_heads * seqlen_q_rounded)?)
         } else {
@@ -1367,6 +1378,29 @@ pub fn get_num_splits(
     num_splits as usize
 }
 
+/// Paged variant of [`get_num_splits`]: the paged split-KV kernel uses a fixed
+/// 32-token key tile (so a tile never straddles two pages), unlike the
+/// non-paged kernel's head-size-dependent tile.
+pub fn get_num_splits_paged(
+    batch_size: usize,
+    num_heads: usize,
+    max_seqlen_k: usize,
+    max_seqlen_q: usize,
+    num_sm: usize,
+) -> usize {
+    const BLOCK_N: usize = 32;
+    let num_n_blocks = max_seqlen_k.div_ceil(BLOCK_N);
+    let num_m_blocks = max_seqlen_q.div_ceil(64);
+    let num_splits = num_splits_heuristic(
+        (batch_size * num_heads * num_m_blocks) as i32,
+        (num_sm * 2) as i32,
+        num_n_blocks as i32,
+        128,
+    );
+    assert!(num_splits <= 128, "num_splits > 128 not supported");
+    num_splits as usize
+}
+
 /// Query the number of streaming multiprocessors on the device, cached.
 pub fn get_multiprocessor_count(device: &candle::CudaDevice) -> Result<i32> {
     use candle::cuda_backend::cudarc::driver::{result, sys};
@@ -1393,7 +1427,7 @@ fn flash_attn_with_kvcache_impl(
     window_size_right: Option<usize>,
     softcap: Option<f32>,
 ) -> Result<Tensor> {
-    let (batch, seqlen_q, num_heads, head_size) = q.dims4()?;
+    let (batch, seqlen_q, num_heads, _) = q.dims4()?;
     let (q, seqlens_q, seqlens_k, block_table, max_seqlen_k, page_block_size) =
         kvcache_to_varlen(q, k_cache, v_cache, context_lens, block_table)?;
 
@@ -1403,10 +1437,9 @@ fn flash_attn_with_kvcache_impl(
     let num_splits = if q.device().is_cuda() {
         let dev = q.device().as_cuda_device()?;
         let num_sm = get_multiprocessor_count(dev)? as usize;
-        Some(get_num_splits(
+        Some(get_num_splits_paged(
             batch,
             num_heads,
-            head_size,
             max_seqlen_k,
             seqlen_q,
             num_sm,
@@ -1465,8 +1498,8 @@ pub fn flash_attn_with_kvcache(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Windowed, optionally soft-capped variant of [`flash_attn_with_kvcache`].
+#[allow(clippy::too_many_arguments)]
 pub fn flash_attn_with_kvcache_windowed_softcap(
     q: &Tensor,
     k_cache: &Tensor,

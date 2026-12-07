@@ -2078,3 +2078,48 @@ fn quantize_on_device_cuda_matches_cpu() -> Result<()> {
     assert_eq!(on_dev.device().location(), dev.location());
     Ok(())
 }
+
+#[test]
+#[cfg(feature = "cuda")]
+fn iq_indexed_moe_forward_matches_reference() -> Result<()> {
+    use quantized::QTensor;
+    let dev = test_cuda_device()?;
+    if dev.is_cpu() {
+        return Ok(());
+    }
+    // Two IQ4_XS experts, each (n=2, k=256). Expert e dequantizes every
+    // element to (e+1) * 4064.0 (d=e+1, scale=-32, KVALUES[0]=-127), so the
+    // experts are distinguishable and the reference is exact.
+    const NUM_EXPERTS: usize = 2;
+    const N: usize = 2;
+    const K: usize = 256;
+    const PER_ELEMENT: [f32; 2] = [4064.0, 2.0 * 4064.0];
+    let mut bytes = vec![0u8; NUM_EXPERTS * N * (K / 256) * 136];
+    for e in 0..NUM_EXPERTS {
+        for r in 0..N {
+            for blk in 0..K / 256 {
+                let off = ((e * N + r) * (K / 256) + blk) * 136;
+                bytes[off..off + 2]
+                    .copy_from_slice(&half::f16::from_f32((e + 1) as f32).to_bits().to_le_bytes());
+            }
+        }
+    }
+    let w_q = QTensor::from_cpu_data(bytes, &dev, GgmlDType::IQ4_XS, &candle_core::Shape::from((NUM_EXPERTS, N, K)))?;
+
+    // batch=2, topk=1, ids=[0,1]: task 0 uses expert 0, task 1 uses expert 1.
+    // Each input row is all 0.25, so task t output[j] = 0.25 * K * PER_ELEMENT[t][j].
+    let input = Tensor::from_vec(vec![0.25f32; K * 2], (2, 1, K), &dev)?;
+    let ids = Tensor::from_vec(vec![0u32, 1], (2, 1), &dev)?;
+    let got = w_q.indexed_moe_forward(&input, &ids)?;
+    assert_eq!(got.shape().dims(), [2, 1, N]);
+    let got = got.to_vec3::<f32>()?;
+    // The kernel quantizes the f32 input to Q8_1 internally, so allow a small
+    // relative error against the exact reference.
+    let expected_row: f32 = 0.25 * K as f32;
+    let rel = |a: f32, b: f32| (a - b).abs() / b.max(1.0);
+    assert!(rel(got[0][0][0], expected_row * PER_ELEMENT[0]) < 1e-2, "expert 0: {}", got[0][0][0]);
+    assert!(rel(got[0][0][1], expected_row * PER_ELEMENT[0]) < 1e-2);
+    assert!(rel(got[1][0][0], expected_row * PER_ELEMENT[1]) < 1e-2, "expert 1: {}", got[1][0][0]);
+    assert!(rel(got[1][0][1], expected_row * PER_ELEMENT[1]) < 1e-2);
+    Ok(())
+}

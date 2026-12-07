@@ -5895,6 +5895,220 @@ DEQUANTIZE_IQ(iq2_s)
 DEQUANTIZE_IQ(iq4_xs)
 DEQUANTIZE_IQ(iq1_m)
 
+// IQ vector-dot products against Q8_1, used by the indexed-MoE and mmvq paths.
+static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+    const block_iq2_xxs * bq = (const block_iq2_xxs *) vbq;
+    const uint16_t * q2 = bq->qs + 4 * iqs;
+    const uint32_t aux32_0 = q2[0] | ((uint32_t) q2[1] << 16);
+    const uint32_t aux32_1 = q2[2] | ((uint32_t) q2[3] << 16);
+    const float d = __half2float(bq->d) * (0.5f + (float) (aux32_1 >> 28)) * 0.25f;
+    const float d8 = __low2float(bq8_1[iqs].ds);
+    const int8_t * q8 = bq8_1[iqs].qs;
+    float sum = 0.0f;
+    for (int l = 0; l < 4; ++l) {
+        const uint8_t * grid = (const uint8_t *) (iq2xxs_grid_cu + ((aux32_0 >> (8 * l)) & 0xff));
+        const uint8_t signs = ksigns_iq2xs_cu[(aux32_1 >> (7 * l)) & 127];
+        for (int j = 0; j < 8; ++j) {
+            const float value = d * (float) grid[j] *
+                (signs & kmask_iq2xs_cu[j] ? -1.0f : 1.0f);
+            sum += value * (float) q8[8 * l + j] * d8;
+        }
+    }
+    return sum;
+}
+
+static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+    const block_iq2_xs * bq = (const block_iq2_xs *) vbq;
+    const uint16_t * q2 = bq->qs + 4 * iqs;
+    const uint8_t ls1 = bq->scales[iqs] & 0xf;
+    const uint8_t ls2 = bq->scales[iqs] >> 4;
+    const int8_t * q8 = bq8_1[iqs].qs;
+    int sum1 = 0;
+    int sum2 = 0;
+    for (int l = 0; l < 4; ++l) {
+        const uint8_t * grid = (const uint8_t *) (iq2xs_grid_cu + (q2[l] & 511));
+        const uint8_t signs = ksigns_iq2xs_cu[q2[l] >> 9];
+        int * sum = l < 2 ? &sum1 : &sum2;
+        for (int j = 0; j < 8; ++j) {
+            *sum += (int) q8[8 * l + j] * (int) grid[j] *
+                (signs & kmask_iq2xs_cu[j] ? -1 : 1);
+        }
+    }
+    const float d = __half2float(bq->d) * __low2float(bq8_1[iqs].ds) * 0.25f;
+    return d * ((0.5f + ls1) * sum1 + (0.5f + ls2) * sum2);
+}
+
+static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+    const block_iq3_xxs * bq = (const block_iq3_xxs *) vbq;
+    const uint8_t * q3 = bq->qs + 8 * iqs;
+    const uint16_t * gas = (const uint16_t *) (bq->qs + QK_IQ3_XXS / 4) + 2 * iqs;
+    uint32_t aux32 = gas[0] | ((uint32_t) gas[1] << 16);
+    const int8_t * q8 = bq8_1[iqs].qs;
+    int sum = 0;
+    for (int l = 0; l < 4; ++l) {
+        const uint8_t * grid1 = (const uint8_t *) (iq3xxs_grid_cu + q3[2 * l]);
+        const uint8_t * grid2 = (const uint8_t *) (iq3xxs_grid_cu + q3[2 * l + 1]);
+        const uint8_t signs = ksigns_iq2xs_cu[aux32 & 127];
+        for (int j = 0; j < 4; ++j) {
+            sum += (int) q8[8 * l + j] * (int) grid1[j] *
+                (signs & kmask_iq2xs_cu[j] ? -1 : 1);
+            sum += (int) q8[8 * l + 4 + j] * (int) grid2[j] *
+                (signs & kmask_iq2xs_cu[j + 4] ? -1 : 1);
+        }
+        aux32 >>= 7;
+    }
+    const float d = __half2float(bq->d) * (0.5f + (float) aux32) *
+        __low2float(bq8_1[iqs].ds) * 0.5f;
+    return d * sum;
+}
+
+static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+    const block_iq4_xs * bq = (const block_iq4_xs *) vbq;
+    const uint8_t * q4 = bq->qs + 16 * iqs;
+    const int8_t * q8 = bq8_1[iqs].qs;
+    const int ls = ((bq->scales_l[iqs / 2] >> (4 * (iqs % 2))) & 0xf) |
+        (((bq->scales_h >> (2 * iqs)) & 3) << 4);
+    const float d = __half2float(bq->d) * (float) (ls - 32) *
+        __low2float(bq8_1[iqs].ds);
+    int sum = 0;
+    for (int j = 0; j < 16; ++j) {
+        sum += (int) kvalues_iq4nl_cu[q4[j] & 0xf] * (int) q8[j];
+        sum += (int) kvalues_iq4nl_cu[q4[j] >> 4] * (int) q8[j + 16];
+    }
+    return d * sum;
+}
+
+static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+    const block_iq2_s * bq = (const block_iq2_s *) vbq;
+    const int8_t * q8 = bq8_1[iqs].qs;
+    float sum = 0.0f;
+    for (int l = 0; l < 4; ++l) {
+        const uint8_t * grid = (const uint8_t *) (iq2s_grid_cu +
+            (bq->qs[4 * iqs + l] | ((bq->qh[iqs] << (8 - 2 * l)) & 0x300)));
+        const uint8_t signs = bq->qs[QK_IQ2_S / 8 + 4 * iqs + l];
+        const float d = __half2float(bq->d) *
+            (0.5f + (float) ((bq->scales[iqs] >> (4 * (l / 2))) & 0xf)) * 0.25f;
+        for (int j = 0; j < 8; ++j) {
+            sum += d * (float) grid[j] * (signs & kmask_iq2xs_cu[j] ? -1.0f : 1.0f) *
+                (float) q8[8 * l + j];
+        }
+    }
+    return sum * __low2float(bq8_1[iqs].ds);
+}
+
+static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+    const block_iq3_s * bq = (const block_iq3_s *) vbq;
+    const float d = __half2float(bq->d) *
+        (0.5f + (float) ((bq->scales[iqs / 2] >> (4 * (iqs % 2))) & 0xf)) * 0.5f;
+    const uint8_t * qs = bq->qs + 8 * iqs;
+    const int8_t * q8 = bq8_1[iqs].qs;
+    float sum = 0.0f;
+    for (int l = 0; l < 4; ++l) {
+        const uint8_t * grid1 = (const uint8_t *) (iq3xs_grid_cu +
+            (qs[2 * l] | ((bq->qh[iqs] << (8 - 2 * l)) & 256)));
+        const uint8_t * grid2 = (const uint8_t *) (iq3xs_grid_cu +
+            (qs[2 * l + 1] | ((bq->qh[iqs] << (7 - 2 * l)) & 256)));
+        const uint8_t signs = bq->signs[4 * iqs + l];
+        for (int j = 0; j < 4; ++j) {
+            sum += d * (float) grid1[j] * (signs & kmask_iq2xs_cu[j] ? -1.0f : 1.0f) *
+                (float) q8[8 * l + j];
+            sum += d * (float) grid2[j] * (signs & kmask_iq2xs_cu[j + 4] ? -1.0f : 1.0f) *
+                (float) q8[8 * l + 4 + j];
+        }
+    }
+    return sum * __low2float(bq8_1[iqs].ds);
+}
+
+static __device__ __forceinline__ float vec_dot_iq1_s_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+    const block_iq1_s * bq = (const block_iq1_s *) vbq;
+    const uint16_t qh = bq->qh[iqs];
+    const float d = __half2float(bq->d) * (2.0f * ((qh >> 12) & 7) + 1.0f);
+    const float delta = qh & 0x8000 ? -1.125f : -0.875f;
+    const int8_t * q8 = bq8_1[iqs].qs;
+    float sum = 0.0f;
+    for (int l = 0; l < 4; ++l) {
+        const uint32_t grid = (uint32_t) iq1s_grid_cu[
+            bq->qs[4 * iqs + l] | (((qh >> (3 * l)) & 7) << 8)];
+        const uint8_t * g = (const uint8_t *) &grid;
+        for (int j = 0; j < 4; ++j) {
+            sum += ((float) (g[j] & 0xf) + delta) * (float) q8[8 * l + j];
+            sum += ((float) (g[j] >> 4) + delta) * (float) q8[8 * l + 4 + j];
+        }
+    }
+    const float2 ds = __half22float2(bq8_1[iqs].ds);
+    return d * (ds.x * sum + ds.y * delta);
+}
+
+static __device__ __forceinline__ float vec_dot_iq1_m_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+    const block_iq1_m * bq = (const block_iq1_m *) vbq;
+    const uint16_t * sc = (const uint16_t *) bq->scales;
+    const uint16_t scale_bits = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) |
+        ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
+    const float base_d = __half2float(*((const half *) &scale_bits));
+    const int8_t * q8 = bq8_1[iqs].qs;
+    float sum = 0.0f;
+    for (int l = 0; l < 4; ++l) {
+        const int ib16 = 2 * iqs + l / 2;
+        const float scale = 2.0f * ((sc[ib16 / 4] >> (3 * (ib16 % 4))) & 7) + 1.0f;
+        const uint8_t qh = bq->qh[2 * iqs + l / 2];
+        const float delta = qh & (0x08 << (4 * (l % 2))) ? -1.125f : -0.875f;
+        const uint32_t grid = (uint32_t) iq1s_grid_cu[
+            bq->qs[4 * iqs + l] | (((qh >> (4 * (l % 2))) & 7) << 8)];
+        const uint8_t * g = (const uint8_t *) &grid;
+        for (int j = 0; j < 4; ++j) {
+            sum += scale * ((float) (g[j] & 0xf) + delta) * (float) q8[8 * l + j];
+            sum += scale * ((float) (g[j] >> 4) + delta) * (float) q8[8 * l + 4 + j];
+        }
+    }
+    return sum * base_d * __low2float(bq8_1[iqs].ds);
+}
+
+static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+    const block_iq4_nl * bq = (const block_iq4_nl *) vbq;
+    const uint8_t * q4 = bq->qs + 4 * iqs;
+    const int8_t * q8 = bq8_1->qs;
+    float sum = 0.0f;
+    for (int j = 0; j < 4; ++j) {
+        sum += (float) kvalues_iq4nl_cu[q4[j] & 0xf] * (float) q8[4 * iqs + j];
+        sum += (float) kvalues_iq4nl_cu[q4[j] >> 4] * (float) q8[16 + 4 * iqs + j];
+    }
+    return sum * __half2float(bq->d) * __low2float(bq8_1->ds);
+}
+
+// Indexed-MoE kernels for the IQ formats. Each instantiates the shared
+// indexed_moe_forward template with the IQ block type and its vec-dot.
+#define DEFINE_INDEXED_IQ_KERNEL(name, qk, qi, block_q_t, vdr, vec_dot_q_cuda) \
+    extern "C" __global__ void indexed_moe_forward_##name(                    \
+        const void * all_weights, const void * all_inputs,                    \
+        const unsigned int * indices, float * all_outputs, const int n,      \
+        const int k, const int batch, const int topk, const int k_padded,    \
+        const int input_dim1) {                                              \
+        indexed_moe_forward<qk, qi, block_q_t, vdr, vec_dot_q_cuda>(          \
+            all_weights, all_inputs, indices, all_outputs, n, k, batch,      \
+            topk, k_padded, input_dim1);                                     \
+    }
+
+DEFINE_INDEXED_IQ_KERNEL(iq2_xxs_q8_1, QK_IQ2_XXS, QI_IQ2_XXS, block_iq2_xxs, VDR_IQ2_XXS_Q8_1_MMVQ, vec_dot_iq2_xxs_q8_1)
+DEFINE_INDEXED_IQ_KERNEL(iq2_xs_q8_1, QK_IQ2_XS, QI_IQ2_XS, block_iq2_xs, VDR_IQ2_XS_Q8_1_MMVQ, vec_dot_iq2_xs_q8_1)
+DEFINE_INDEXED_IQ_KERNEL(iq3_xxs_q8_1, QK_IQ3_XXS, QI_IQ3_XXS, block_iq3_xxs, VDR_IQ3_XXS_Q8_1_MMVQ, vec_dot_iq3_xxs_q8_1)
+DEFINE_INDEXED_IQ_KERNEL(iq4_xs_q8_1, QK_IQ4_XS, QI_IQ4_XS, block_iq4_xs, VDR_IQ4_XS_Q8_1_MMVQ, vec_dot_iq4_xs_q8_1)
+DEFINE_INDEXED_IQ_KERNEL(iq1_s_q8_1, QK_IQ1_S, QI_IQ1_S, block_iq1_s, VDR_IQ1_S_Q8_1_MMVQ, vec_dot_iq1_s_q8_1)
+DEFINE_INDEXED_IQ_KERNEL(iq4_nl_q8_1, QK4_NL, QI_IQ4_NL, block_iq4_nl, VDR_IQ4_NL_Q8_1_MMVQ, vec_dot_iq4_nl_q8_1)
+DEFINE_INDEXED_IQ_KERNEL(iq3_s_q8_1, QK_IQ3_S, QI_IQ3_S, block_iq3_s, VDR_IQ3_S_Q8_1_MMVQ, vec_dot_iq3_s_q8_1)
+DEFINE_INDEXED_IQ_KERNEL(iq2_s_q8_1, QK_IQ2_S, QI_IQ2_S, block_iq2_s, VDR_IQ2_S_Q8_1_MMVQ, vec_dot_iq2_s_q8_1)
+DEFINE_INDEXED_IQ_KERNEL(iq1_m_q8_1, QK_IQ1_M, QI_IQ1_M, block_iq1_m, VDR_IQ1_M_Q8_1_MMVQ, vec_dot_iq1_m_q8_1)
+
+#undef DEFINE_INDEXED_IQ_KERNEL
+
 // ===================== GPU quantization kernels =====================
 // Ported from guoqingbao/candle-main; the packing and level-search math match
 // Candle's CPU quantizers bit-for-bit.

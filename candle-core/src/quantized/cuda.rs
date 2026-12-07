@@ -646,6 +646,15 @@ fn indexed_moe_forward_fused_q8_1_input(
         GgmlDType::Q5K => "indexed_moe_forward_q5k_q8_1",
         GgmlDType::Q6K => "indexed_moe_forward_q6k_q8_1",
         GgmlDType::Q8_0 => "indexed_moe_forward_q8_0_q8_1",
+        GgmlDType::IQ2_XXS => "indexed_moe_forward_iq2_xxs_q8_1",
+        GgmlDType::IQ2_XS => "indexed_moe_forward_iq2_xs_q8_1",
+        GgmlDType::IQ3_XXS => "indexed_moe_forward_iq3_xxs_q8_1",
+        GgmlDType::IQ4_XS => "indexed_moe_forward_iq4_xs_q8_1",
+        GgmlDType::IQ1_S => "indexed_moe_forward_iq1_s_q8_1",
+        GgmlDType::IQ4_NL => "indexed_moe_forward_iq4_nl_q8_1",
+        GgmlDType::IQ3_S => "indexed_moe_forward_iq3_s_q8_1",
+        GgmlDType::IQ2_S => "indexed_moe_forward_iq2_s_q8_1",
+        GgmlDType::IQ1_M => "indexed_moe_forward_iq1_m_q8_1",
         _ => crate::bail!("unsupported dtype for indexed_moe_forward {w_dtype:?}"),
     };
     let func = dev.get_or_load_func(kernel_name, &candle_kernels::QUANTIZED)?;
@@ -700,6 +709,15 @@ impl QCudaStorage {
                 | GgmlDType::Q4K
                 | GgmlDType::Q5K
                 | GgmlDType::Q6K
+                | GgmlDType::IQ2_XXS
+                | GgmlDType::IQ2_XS
+                | GgmlDType::IQ3_XXS
+                | GgmlDType::IQ4_XS
+                | GgmlDType::IQ1_S
+                | GgmlDType::IQ4_NL
+                | GgmlDType::IQ3_S
+                | GgmlDType::IQ2_S
+                | GgmlDType::IQ1_M
         ) {
             let input_storage = input.as_cuda_slice::<f32>()?;
             let ids_storage = ids.as_cuda_slice::<u32>()?;

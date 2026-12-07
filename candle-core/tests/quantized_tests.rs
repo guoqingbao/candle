@@ -1856,6 +1856,42 @@ test_device!(
     iq4_xs_gpu_dequant_metal
 );
 
+#[test]
+#[cfg(feature = "cuda")]
+fn all_iq_types_dequantize_on_cuda() -> Result<()> {
+    use quantized::QStorage;
+    let dev = test_cuda_device()?;
+    if dev.is_cpu() {
+        return Ok(());
+    }
+    // (dtype, block bytes, elements per block). A zeroed block dequantizes to
+    // finite values for every IQ type; this guards against the CPU-fallback
+    // panic path for the five raw types (regression for the CUDA dequant
+    // routing).
+    let cases: [(GgmlDType, usize, usize); 9] = [
+        (GgmlDType::IQ2_XXS, 66, 256),
+        (GgmlDType::IQ2_XS, 74, 256),
+        (GgmlDType::IQ3_XXS, 98, 256),
+        (GgmlDType::IQ4_XS, 136, 256),
+        (GgmlDType::IQ1_S, 50, 256),
+        (GgmlDType::IQ4_NL, 18, 32),
+        (GgmlDType::IQ3_S, 110, 256),
+        (GgmlDType::IQ2_S, 82, 256),
+        (GgmlDType::IQ1_M, 56, 256),
+    ];
+    for (dtype, block_bytes, elems) in cases {
+        let bytes = vec![0u8; block_bytes * 2]; // two blocks
+        let storage = QStorage::from_data(std::borrow::Cow::Owned(bytes), &dev, dtype)?;
+        let qt = quantized::QTensor::new(storage, (elems * 2,))?;
+        let out = qt.dequantize(&dev)?.to_vec1::<f32>()?;
+        assert!(
+            out.iter().all(|x| x.is_finite()),
+            "{dtype:?} CUDA dequant produced non-finite values"
+        );
+    }
+    Ok(())
+}
+
 fn iq4_xs_matmul(dev: &Device) -> Result<()> {
     if !dev.is_cuda() {
         return Ok(());

@@ -2,7 +2,7 @@ use candle_core::{
     bail,
     quantized::{self, GgmlDType},
     test_device,
-    test_utils::to_vec2_round,
+    test_utils::{assert_tensor_eq, to_vec2_round},
     DType, Device, IndexOp, Module, Result, Tensor, Var,
 };
 use quantized::{k_quants, GgmlType};
@@ -1954,4 +1954,56 @@ fn iq_types_load_and_round_trip() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn qtensor_cat_rows_cuda() -> Result<()> {
+    use quantized::QTensor;
+    let dev = test_cuda_device()?;
+    if dev.is_cpu() {
+        return Ok(());
+    }
+    let w1 = Tensor::rand(-1.0, 1.0, (4, 256), &dev)?;
+    let w2 = Tensor::rand(-1.0, 1.0, (4, 256), &dev)?;
+    let q1 = QTensor::quantize(&w1, GgmlDType::Q4_0)?;
+    let q2 = QTensor::quantize(&w2, GgmlDType::Q4_0)?;
+    let cat = QTensor::cat_rows(&[&q1, &q2])?;
+    assert_eq!(cat.shape().dims(), [8, 256]);
+    // Concatenating the raw rows must equal stacking the individual dequants.
+    let cat_deq = cat.dequantize(&dev)?;
+    let stacked = Tensor::cat(&[&q1.dequantize(&dev)?, &q2.dequantize(&dev)?], 0)?;
+    assert_tensor_eq(&cat_deq, &stacked)?;
+    // Incompatible shapes must be rejected.
+    let bad = Tensor::rand(-1.0, 1.0, (4, 128), &dev)?;
+    let qb = QTensor::quantize(&bad, GgmlDType::Q4_0)?;
+    assert!(QTensor::cat_rows(&[&q1, &qb]).is_err());
+    Ok(())
+}
+
+#[test]
+fn qtensor_from_cpu_data_cuda() -> Result<()> {
+    use quantized::QTensor;
+    let dev = test_cuda_device()?;
+    if dev.is_cpu() {
+        return Ok(());
+    }
+    // Quantize on the CPU, upload the raw bytes to CUDA, and confirm the GPU
+    // dequant matches the CPU dequant exactly.
+    let w = Tensor::rand(-1.0, 1.0, (4, 256), &Device::Cpu)?;
+    let q_cpu = QTensor::quantize(&w, GgmlDType::Q4_0)?;
+    let bytes = q_cpu.data()?.into_owned();
+    let q_gpu = QTensor::from_cpu_data(bytes, &dev, GgmlDType::Q4_0, q_cpu.shape())?;
+    let deq_cpu = q_cpu.dequantize(&Device::Cpu)?;
+    let deq_gpu = q_gpu.dequantize(&dev)?;
+    assert_tensor_eq(&deq_gpu, &deq_cpu.to_device(&dev)?)?;
+    Ok(())
+}
+
+fn test_cuda_device() -> Result<Device> {
+    let count = cudarc::driver::safe::CudaContext::device_count()
+        .map_err(candle_core::cuda::CudaError::from)?;
+    if count < 1 {
+        return Ok(Device::Cpu);
+    }
+    Device::new_cuda(0)
 }

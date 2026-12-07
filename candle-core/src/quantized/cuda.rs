@@ -672,6 +672,62 @@ impl QCudaStorage {
         &self.device
     }
 
+    /// Concatenate the raw quantized rows of several same-dtype storages into
+    /// one, without dequantizing. GGUF rows contain a whole number of blocks,
+    /// so every checkpoint byte is preserved.
+    pub(crate) fn cat_rows(storages: &[&Self]) -> Result<Self> {
+        let first = storages
+            .first()
+            .ok_or_else(|| crate::Error::Msg("cannot concatenate zero quantized tensors".into()))?;
+        if storages.iter().any(|s| s.dtype != first.dtype) {
+            crate::bail!("cannot concatenate quantized CUDA tensors with different dtypes");
+        }
+        let len: usize = storages.iter().map(|s| s.data.len).sum();
+        let padding = MATRIX_ROW_PADDING * first.dtype.type_size() / first.dtype.block_size();
+        let mut inner = unsafe { first.device.alloc::<u8>(len + padding)? };
+        let mut offset = 0usize;
+        for storage in storages {
+            let src = storage.data.inner.slice(..storage.data.len);
+            let mut dst = inner.slice_mut(offset..offset + storage.data.len);
+            first.device.memcpy_dtod(&src, &mut dst)?;
+            offset += storage.data.len;
+        }
+        Ok(Self {
+            data: PaddedCudaSlice { inner, len },
+            dtype: first.dtype,
+            device: first.device.clone(),
+        })
+    }
+
+    /// Upload raw quantized bytes from the host, checking the size against the
+    /// dtype's block layout.
+    pub(crate) fn from_cpu_data(
+        device: &CudaDevice,
+        elem_count: usize,
+        dtype: GgmlDType,
+        data: &[u8],
+    ) -> Result<Self> {
+        let size_in_bytes = ceil_div(elem_count, dtype.block_size()) * dtype.type_size();
+        if data.len() != size_in_bytes {
+            crate::bail!(
+                "invalid quantized cuda upload size: got {}, expected {}",
+                data.len(),
+                size_in_bytes
+            );
+        }
+        let padded_len = data.len() + MATRIX_ROW_PADDING * dtype.type_size() / dtype.block_size();
+        let mut inner = unsafe { device.alloc::<u8>(padded_len)? };
+        device.memcpy_htod(data, &mut inner.slice_mut(..data.len()))?;
+        Ok(Self {
+            data: PaddedCudaSlice {
+                inner,
+                len: data.len(),
+            },
+            device: device.clone(),
+            dtype,
+        })
+    }
+
     pub fn dequantize(&self, elem_count: usize) -> Result<CudaStorage> {
         fn deq<T: GgmlType>(buffer: &[u8], n: usize, dst: &mut [f32]) {
             let slice = unsafe { std::slice::from_raw_parts(buffer.as_ptr() as *const T, n) };

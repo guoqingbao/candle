@@ -27,8 +27,59 @@ impl QMetalStorage {
         })
     }
 
+    /// Concatenate the raw rows of several same-dtype quantized Metal buffers
+    /// into one, without dequantizing.
+    pub(crate) fn cat_rows(storages: &[&Self]) -> Result<Self> {
+        let first = storages
+            .first()
+            .ok_or_else(|| crate::Error::Msg("cannot concatenate zero quantized tensors".into()))?;
+        if storages.iter().any(|s| s.dtype != first.dtype) {
+            crate::bail!("cannot concatenate quantized Metal tensors with different dtypes");
+        }
+        let byte_len: usize = storages.iter().map(|s| s.buffer.length() as usize).sum();
+        let buffer = first.device.allocate_zeros(byte_len)?;
+        let mut blit = first.device.blit_command_encoder()?;
+        blit.set_label("quantized_row_concat");
+        let mut offset = 0usize;
+        for storage in storages {
+            let length = storage.buffer.length() as usize;
+            blit.copy_from_buffer(&storage.buffer, 0, &buffer, offset, length);
+            offset += length;
+        }
+        first.device.wait_until_completed()?;
+        Ok(Self {
+            dtype: first.dtype,
+            device: first.device.clone(),
+            buffer,
+        })
+    }
+
     pub fn dtype(&self) -> GgmlDType {
         self.dtype
+    }
+
+    /// Build a Metal quantized storage from raw host bytes, checking the byte
+    /// length against the dtype's block layout.
+    pub(crate) fn from_cpu_data(
+        device: &MetalDevice,
+        elem_count: usize,
+        dtype: GgmlDType,
+        data: &[u8],
+    ) -> Result<Self> {
+        let size = elem_count * dtype.type_size() / dtype.block_size();
+        if data.len() != size {
+            crate::bail!(
+                "invalid quantized metal upload size: got {}, expected {}",
+                data.len(),
+                size
+            );
+        }
+        let buffer = device.new_buffer_with_data(data)?;
+        Ok(Self {
+            buffer,
+            device: device.clone(),
+            dtype,
+        })
     }
 
     pub fn device(&self) -> &MetalDevice {

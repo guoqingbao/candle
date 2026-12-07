@@ -649,6 +649,83 @@ impl QTensor {
         })
     }
 
+    /// Concatenate two-dimensional accelerator-backed quantized tensors by
+    /// rows without dequantizing or requantizing their payload. GGUF rows
+    /// contain an integral number of blocks, so every checkpoint bit is kept.
+    pub fn cat_rows(tensors: &[&QTensor]) -> Result<Self> {
+        let first = tensors
+            .first()
+            .ok_or_else(|| crate::Error::Msg("cannot concatenate zero quantized tensors".into()))?;
+        let (mut rows, cols) = first.shape.dims2()?;
+        let dtype = first.dtype();
+        for tensor in &tensors[1..] {
+            let (tensor_rows, tensor_cols) = tensor.shape.dims2()?;
+            if tensor_cols != cols || tensor.dtype() != dtype {
+                crate::bail!(
+                    "incompatible quantized row concatenation: {:?} {:?} versus {:?} {:?}",
+                    first.shape,
+                    dtype,
+                    tensor.shape,
+                    tensor.dtype()
+                );
+            }
+            rows += tensor_rows;
+        }
+        let storage = match &first.storage {
+            QStorage::Cuda(_) => {
+                let storages = tensors
+                    .iter()
+                    .map(|tensor| match &tensor.storage {
+                        QStorage::Cuda(storage) => Ok(storage),
+                        _ => crate::bail!("quantized row concatenation requires one CUDA device"),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                QStorage::Cuda(cuda::QCudaStorage::cat_rows(&storages)?)
+            }
+            QStorage::Metal(_) => {
+                let storages = tensors
+                    .iter()
+                    .map(|tensor| match &tensor.storage {
+                        QStorage::Metal(storage) => Ok(storage),
+                        _ => crate::bail!("quantized row concatenation requires one Metal device"),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                QStorage::Metal(metal::QMetalStorage::cat_rows(&storages)?)
+            }
+            _ => crate::bail!("quantized row concatenation requires one accelerator device"),
+        };
+        Ok(Self {
+            storage,
+            shape: Shape::from((rows, cols)),
+            repacked_qs: repack::PackedCache::new(),
+        })
+    }
+
+    /// Build a quantized tensor on `device` from raw host bytes, checking the
+    /// byte length against the dtype's block layout. This is the zero-copy
+    /// path for uploading pre-quantized GGUF tensors.
+    pub fn from_cpu_data(
+        data: Vec<u8>,
+        device: &Device,
+        dtype: GgmlDType,
+        shape: &Shape,
+    ) -> Result<Self> {
+        let elem_count = shape.elem_count();
+        let storage = match device {
+            Device::Cuda(cuda) => {
+                QStorage::Cuda(cuda::QCudaStorage::from_cpu_data(cuda, elem_count, dtype, &data)?)
+            }
+            Device::Metal(metal) => {
+                QStorage::Metal(metal::QMetalStorage::from_cpu_data(metal, elem_count, dtype, &data)?)
+            }
+            Device::Cpu => {
+                let q = dtype.from_data(std::borrow::Cow::Owned(data));
+                QStorage::Cpu(q)
+            }
+        };
+        Self::new(storage, shape.clone())
+    }
+
     pub fn quantize(src: &Tensor, dtype: GgmlDType) -> Result<Self> {
         let shape = src.shape();
         let block_size = dtype.block_size();

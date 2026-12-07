@@ -211,6 +211,9 @@ impl FlashAttn {
                 /* mm_prefix_ranges_ptr */ std::ptr::null(),
                 /* mm_prefix_range_batch_stride */ 0,
                 /* max_mm_prefix_ranges */ 0,
+                /* num_splits */ 1,
+                /* softmax_lseaccum_ptr */ std::ptr::null(),
+                /* oaccum_ptr */ std::ptr::null(),
                 /* stream_ptr */ stream.cu_stream() as *mut core::ffi::c_void,
             )
         }
@@ -458,6 +461,11 @@ struct FlashAttnVarLen {
     pub window_size_left: Option<usize>,
     pub window_size_right: Option<usize>,
     pub softcap: Option<f32>,
+    // Number of split-KV partitions for the decode path. None (or 1) uses a
+    // single split; >1 partitions the key sequence and merges partial results
+    // through the lse/o accumulators, improving SM utilization for small-batch
+    // decode with long contexts.
+    pub num_splits: Option<usize>,
 }
 
 impl FlashAttnVarLen {
@@ -723,6 +731,25 @@ impl FlashAttnVarLen {
             window_size_right = self.max_seqlen_k as i32;
         }
 
+        // Split-KV decode: partition the key sequence across num_splits and
+        // merge the partial results through the lse/o accumulators. This
+        // improves SM utilization for small-batch decode with long contexts.
+        let num_splits = self.num_splits.unwrap_or(1);
+        let lseaccum = if num_splits > 1 {
+            Some(dev.alloc_zeros::<f32>(num_splits * batch_size * num_heads * seqlen_q_rounded)?)
+        } else {
+            None
+        };
+        let oaccum = if num_splits > 1 {
+            // The split-KV kernel writes every partition of oaccum before the
+            // merge reads it, so an uninitialized allocation is safe here.
+            Some(unsafe { dev.alloc::<T>(
+                num_splits * batch_size * num_heads * seqlen_q_rounded * head_size_rounded,
+            ) }?)
+        } else {
+            None
+        };
+
         unsafe {
             let (q_ptr, _guard) = q.device_ptr(&stream);
             let (k_ptr, _guard) = k.device_ptr(&stream);
@@ -767,6 +794,14 @@ impl FlashAttnVarLen {
                 } else {
                     (std::ptr::null(), 0, 0)
                 };
+            let (lseaccum_ptr, oaccum_ptr) = match (lseaccum.as_ref(), oaccum.as_ref()) {
+                (Some(l), Some(o)) => {
+                    let (l_ptr, _l_guard) = l.device_ptr(&stream);
+                    let (o_ptr, _o_guard) = o.device_ptr(&stream);
+                    (l_ptr as *const core::ffi::c_void, o_ptr as *const core::ffi::c_void)
+                }
+                _ => (std::ptr::null(), std::ptr::null()),
+            };
             ffi::run_mha(
                 q_ptr as *const core::ffi::c_void,
                 k_ptr as *const core::ffi::c_void,
@@ -812,6 +847,9 @@ impl FlashAttnVarLen {
                 /* mm_prefix_ranges_ptr */ mm_prefix_ranges_ptr,
                 /* mm_prefix_range_batch_stride */ mm_prefix_range_batch_stride,
                 /* max_mm_prefix_ranges */ max_mm_prefix_ranges,
+                /* num_splits */ num_splits as i32,
+                /* softmax_lseaccum_ptr */ lseaccum_ptr,
+                /* oaccum_ptr */ oaccum_ptr,
                 /* stream_ptr */ stream.cu_stream() as *mut core::ffi::c_void,
             )
         }
@@ -903,6 +941,7 @@ pub fn flash_attn_varlen(
         window_size_left,
         window_size_right,
         softcap: None,
+        num_splits: None,
     };
     q.apply_op3(k, v, op)
 }
@@ -960,6 +999,7 @@ pub fn flash_attn_varlen_windowed(
         window_size_left,
         window_size_right,
         softcap: None,
+        num_splits: None,
     };
     q.apply_op3(k, v, op)
 }
@@ -1017,6 +1057,7 @@ pub fn flash_attn_varlen_paged_windowed(
         window_size_left,
         window_size_right,
         softcap,
+        num_splits: None,
     };
     q.apply_op3(k, v, op)
 }
@@ -1071,6 +1112,7 @@ pub fn flash_attn_varlen_alibi(
         window_size_left,
         window_size_right,
         softcap: None,
+        num_splits: None,
     };
     q.apply_op3(k, v, op)
 }
@@ -1130,6 +1172,7 @@ pub fn flash_attn_varlen_alibi_windowed(
         window_size_left,
         window_size_right,
         softcap: None,
+        num_splits: None,
     };
     q.apply_op3(k, v, op)
 }
@@ -1191,6 +1234,7 @@ pub fn flash_attn_varlen_alibi_windowed_softcap(
         window_size_left,
         window_size_right,
         softcap: Some(softcap),
+        num_splits: None,
     };
     q.apply_op3(k, v, op)
 }
@@ -1255,6 +1299,89 @@ fn kvcache_to_varlen(
     Ok((q, seqlens_q, seqlens_k, block_table.clone(), max_seqlen_k, page_block_size))
 }
 
+fn num_splits_heuristic(
+    batch_nheads_mblocks: i32,
+    num_sms: i32,
+    num_n_blocks: i32,
+    max_splits_input: i32,
+) -> i32 {
+    if batch_nheads_mblocks as f32 >= 0.8 * num_sms as f32 {
+        return 1;
+    }
+    let max_splits = max_splits_input.min(num_sms).min(num_n_blocks);
+    let mut max_efficiency = 0.0f32;
+    let mut efficiency = Vec::with_capacity(max_splits as usize);
+    let ceildiv = |a: i32, b: i32| (a + b - 1) / b;
+    let is_split_eligible = |num_splits: i32| {
+        num_splits == 1 || ceildiv(num_n_blocks, num_splits) != ceildiv(num_n_blocks, num_splits - 1)
+    };
+    for num_splits in 1..=max_splits {
+        if !is_split_eligible(num_splits) {
+            efficiency.push(0.0);
+        } else {
+            let n_waves = (batch_nheads_mblocks * num_splits) as f32 / num_sms as f32;
+            let eff = n_waves / n_waves.ceil();
+            if eff > max_efficiency {
+                max_efficiency = eff;
+            }
+            efficiency.push(eff);
+        }
+    }
+    for num_splits in 1..=max_splits {
+        if !is_split_eligible(num_splits) {
+            continue;
+        }
+        if efficiency[(num_splits - 1) as usize] >= 0.85 * max_efficiency {
+            return num_splits;
+        }
+    }
+    1
+}
+
+/// Choose the number of split-KV partitions for a decode step, given the
+/// batch, head count and SM count of the device.
+pub fn get_num_splits(
+    batch_size: usize,
+    num_heads: usize,
+    head_size: usize,
+    max_seqlen_k: usize,
+    max_seqlen_q: usize,
+    num_sm: usize,
+) -> usize {
+    let block_n = if head_size <= 64 {
+        256
+    } else if head_size <= 128 {
+        128
+    } else {
+        64
+    };
+    let num_n_blocks = max_seqlen_k.div_ceil(block_n);
+    let num_m_blocks = max_seqlen_q.div_ceil(64);
+    let num_splits = num_splits_heuristic(
+        (batch_size * num_heads * num_m_blocks) as i32,
+        (num_sm * 2) as i32,
+        num_n_blocks as i32,
+        128,
+    );
+    assert!(num_splits <= 128, "num_splits > 128 not supported");
+    num_splits as usize
+}
+
+/// Query the number of streaming multiprocessors on the device, cached.
+pub fn get_multiprocessor_count(device: &candle::CudaDevice) -> Result<i32> {
+    use candle::cuda_backend::cudarc::driver::{result, sys};
+    // Same device-info pattern as candle-core's fast_mmq: resolve the raw
+    // CUdevice from the stream's context and query the attribute.
+    let cu_device = device.cuda_stream().context().cu_device();
+    let nsm = unsafe {
+        result::device::get_attribute(
+            cu_device,
+            sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
+        )
+    };
+    Ok(nsm.unwrap_or(1))
+}
+
 fn flash_attn_with_kvcache_impl(
     q: &Tensor,
     k_cache: &Tensor,
@@ -1266,25 +1393,44 @@ fn flash_attn_with_kvcache_impl(
     window_size_right: Option<usize>,
     softcap: Option<f32>,
 ) -> Result<Tensor> {
-    let (batch, seqlen_q, _, _) = q.dims4()?;
+    let (batch, seqlen_q, num_heads, head_size) = q.dims4()?;
     let (q, seqlens_q, seqlens_k, block_table, max_seqlen_k, page_block_size) =
         kvcache_to_varlen(q, k_cache, v_cache, context_lens, block_table)?;
-    let out = flash_attn_varlen_paged_windowed(
-        &q,
-        k_cache,
-        v_cache,
-        &seqlens_q,
-        &seqlens_k,
-        &block_table,
-        None,
-        seqlen_q,
-        max_seqlen_k,
+
+    // Choose the number of split-KV partitions for the decode step. This is a
+    // performance heuristic: it only helps when the batch is small relative to
+    // the device's SM count and the context is long.
+    let num_splits = if q.device().is_cuda() {
+        let dev = q.device().as_cuda_device()?;
+        let num_sm = get_multiprocessor_count(dev)? as usize;
+        Some(get_num_splits(
+            batch,
+            num_heads,
+            head_size,
+            max_seqlen_k,
+            seqlen_q,
+            num_sm,
+        ))
+    } else {
+        None
+    };
+
+    let op = FlashAttnVarLen {
         softmax_scale,
+        max_seqlen_q: seqlen_q,
+        max_seqlen_k,
+        seqlens_q,
+        seqlens_k,
+        block_table: Some(block_table),
+        mm_prefix_ranges: None,
+        page_block_size: Some(page_block_size),
+        alibi_slopes: None,
         window_size_left,
         window_size_right,
-        page_block_size,
         softcap,
-    )?;
+        num_splits,
+    };
+    let out = q.apply_op3(k_cache, v_cache, op)?;
     let (_, out_heads, out_dim) = out.dims3()?;
     out.reshape((batch, seqlen_q, out_heads, out_dim))
 }

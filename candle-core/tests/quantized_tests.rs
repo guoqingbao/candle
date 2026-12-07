@@ -1785,7 +1785,6 @@ fn bench_qmatmul_prefill_cpu() -> Result<()> {
 }
 #[test]
 fn iq4_xs_dequant_exact_values() -> Result<()> {
-    use quantized::QuantizedType;
     // BlockIQ4XS: d (2B) | scales_h (2B) | scales_l (4B) | qs (128B) = 136 bytes.
     // Case 1: d=1.0, all scales zero (scale = -32), all quants 0x00
     // (KVALUES[0] = -127) -> every output is 1.0 * -32 * -127 = 4064.0.
@@ -1810,7 +1809,9 @@ fn iq4_xs_dequant_exact_values() -> Result<()> {
         assert_eq!(v[236], -3616.0, "IQ4_XS low nibble at base 236");
         assert_eq!(v[252], 4064.0, "IQ4_XS high nibble at base 252");
         assert!(
-            v.iter().enumerate().all(|(i, &x)| i == 236 || i == 252 || x == 4064.0),
+            v.iter()
+                .enumerate()
+                .all(|(i, &x)| i == 236 || i == 252 || x == 4064.0),
             "IQ4_XS: only the two nibbles at base 236 differ"
         );
     } else {
@@ -1820,7 +1821,7 @@ fn iq4_xs_dequant_exact_values() -> Result<()> {
 }
 
 fn iq4_xs_gpu_dequant(dev: &Device) -> Result<()> {
-    use quantized::{QStorage, QuantizedType};
+    use quantized::QStorage;
     if !dev.is_cuda() {
         return Ok(());
     }
@@ -1829,7 +1830,7 @@ fn iq4_xs_gpu_dequant(dev: &Device) -> Result<()> {
     let mut bytes = vec![0u8; 136];
     bytes[0..2].copy_from_slice(&half::f16::from_f32(1.0).to_bits().to_le_bytes());
     bytes[132] = 0x0F; // qs[124]
-    // CPU oracle (S5): v[236] = -3616, v[252] = 4064, all else 4064.
+                       // CPU oracle (S5): v[236] = -3616, v[252] = 4064, all else 4064.
     let cpu = GgmlDType::IQ4_XS.from_data(std::borrow::Cow::Owned(bytes.clone()));
     let cpu_out = cpu.dequantize(256)?;
     let gpu_storage = QStorage::from_data(std::borrow::Cow::Owned(bytes), dev, GgmlDType::IQ4_XS)?;
@@ -1855,9 +1856,61 @@ test_device!(
     iq4_xs_gpu_dequant_metal
 );
 
+fn iq4_xs_matmul(dev: &Device) -> Result<()> {
+    if !dev.is_cuda() {
+        return Ok(());
+    }
+    // Two IQ4_XS blocks (n=2 rows, k=256). d=1.0, scales=0, qs=0 gives a
+    // uniform dequant of 4064.0, except row 1 which uses qs[124]=0x0F.
+    let mut bytes = vec![0u8; 136 * 2];
+    for row in 0..2 {
+        let off = row * 136;
+        bytes[off..off + 2].copy_from_slice(&half::f16::from_f32(1.0).to_bits().to_le_bytes());
+    }
+    bytes[136 + 132] = 0x0F; // row 1, qs[124]
+    let lhs = Tensor::from_vec(vec![0.001f32; 3 * 256], (3, 256), dev)?;
+    let storage = quantized::QStorage::from_data(
+        std::borrow::Cow::Owned(bytes.clone()),
+        dev,
+        GgmlDType::IQ4_XS,
+    )?;
+    let qt = quantized::QTensor::new(storage, (2, 256))?;
+    let res = quantized::QMatMul::from_qtensor(qt)?.forward(&lhs)?;
+
+    // CPU oracle: dequantize the same bytes and run a plain f32 matmul.
+    let cpu_deq = {
+        let q = GgmlDType::IQ4_XS.from_data(std::borrow::Cow::Borrowed(&bytes));
+        let cpu = q.dequantize(512)?;
+        if let candle_core::CpuStorage::F32(v) = cpu {
+            v
+        } else {
+            panic!("expected f32 cpu dequant");
+        }
+    };
+    let w = Tensor::from_slice(&cpu_deq, (2, 256), &Device::Cpu)?;
+    let lhs_cpu = lhs.to_device(&Device::Cpu)?;
+    let want = lhs_cpu.matmul(&w.t()?)?;
+    let got = res.to_device(&Device::Cpu)?;
+    let diff = (&got - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;
+    let scale = want.abs()?.max_all()?.to_scalar::<f32>()?.max(1.0);
+    assert!(
+        diff / scale < 1e-3,
+        "IQ4_XS cuda matmul diverges from cpu oracle: rel {}/{}",
+        diff,
+        scale
+    );
+    Ok(())
+}
+
+test_device!(
+    iq4_xs_matmul,
+    iq4_xs_matmul_cpu,
+    iq4_xs_matmul_cuda,
+    iq4_xs_matmul_metal
+);
+
 #[test]
 fn iq_types_load_and_round_trip() -> Result<()> {
-    use quantized::QuantizedType;
     let dtypes: [(GgmlDType, usize); 9] = [
         (GgmlDType::IQ2_XXS, 66),
         (GgmlDType::IQ2_XS, 74),
@@ -1891,8 +1944,10 @@ fn iq_types_load_and_round_trip() -> Result<()> {
             // The five raw types are CPU-loadable but not CPU-dequantizable.
             _ => {
                 assert!(
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| q.dequantize(elem_count)))
-                        .is_err(),
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                        || q.dequantize(elem_count)
+                    ))
+                    .is_err(),
                     "{dtype:?} must not dequantize on CPU"
                 );
             }

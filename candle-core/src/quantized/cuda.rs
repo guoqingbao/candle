@@ -719,9 +719,13 @@ impl QCudaStorage {
             GgmlDType::Q5K => deq::<crate::quantized::BlockQ5K>(&buffer, block_len, &mut out),
             GgmlDType::Q6K => deq::<crate::quantized::BlockQ6K>(&buffer, block_len, &mut out),
             GgmlDType::Q8K => deq::<crate::quantized::BlockQ8K>(&buffer, block_len, &mut out),
-            GgmlDType::IQ2_XXS => deq::<crate::quantized::BlockIQ2XXS>(&buffer, block_len, &mut out),
+            GgmlDType::IQ2_XXS => {
+                deq::<crate::quantized::BlockIQ2XXS>(&buffer, block_len, &mut out)
+            }
             GgmlDType::IQ2_XS => deq::<crate::quantized::BlockIQ2XS>(&buffer, block_len, &mut out),
-            GgmlDType::IQ3_XXS => deq::<crate::quantized::BlockIQ3XXS>(&buffer, block_len, &mut out),
+            GgmlDType::IQ3_XXS => {
+                deq::<crate::quantized::BlockIQ3XXS>(&buffer, block_len, &mut out)
+            }
             GgmlDType::IQ1_S => deq::<crate::quantized::BlockIQ1S>(&buffer, block_len, &mut out),
             GgmlDType::IQ4_NL => deq::<crate::quantized::BlockIQ4NL>(&buffer, block_len, &mut out),
             GgmlDType::IQ3_S => deq::<crate::quantized::BlockIQ3S>(&buffer, block_len, &mut out),
@@ -897,6 +901,23 @@ impl QCudaStorage {
         }
 
         // Fallback
+        // The IQ formats have no native CUDA matmul kernel, so they are
+        // dequantized to f32 and run through the standard matmul path.
+        let is_iq = matches!(
+            self.dtype,
+            GgmlDType::IQ2_XXS
+                | GgmlDType::IQ2_XS
+                | GgmlDType::IQ3_XXS
+                | GgmlDType::IQ1_S
+                | GgmlDType::IQ4_NL
+                | GgmlDType::IQ3_S
+                | GgmlDType::IQ2_S
+                | GgmlDType::IQ4_XS
+                | GgmlDType::IQ1_M
+        );
+        if is_iq {
+            return self.dequantize_matmul(self_shape, storage, layout);
+        }
         let max_bm = if FORCE_DMMV.load(std::sync::atomic::Ordering::Relaxed) {
             1
         } else {
@@ -992,7 +1013,21 @@ impl QCudaStorage {
             crate::bail!("mismatch on matmul dim {self_shape:?} {:?}", layout.shape())
         }
 
-        let out = if FORCE_DMMV.load(std::sync::atomic::Ordering::Relaxed) {
+        // The IQ formats have no native mmq kernel on CUDA, so they are
+        // dequantized to f32 and run through the standard matmul path.
+        let is_iq = matches!(
+            self.dtype,
+            GgmlDType::IQ2_XXS
+                | GgmlDType::IQ2_XS
+                | GgmlDType::IQ3_XXS
+                | GgmlDType::IQ1_S
+                | GgmlDType::IQ4_NL
+                | GgmlDType::IQ3_S
+                | GgmlDType::IQ2_S
+                | GgmlDType::IQ4_XS
+                | GgmlDType::IQ1_M
+        );
+        let out = if FORCE_DMMV.load(std::sync::atomic::Ordering::Relaxed) || is_iq {
             let data_f32 = self.dequantize(n * k)?;
             let rhs_l = crate::Layout::new((k, n).into(), vec![1, k], 0).broadcast_as((b, k, n))?;
             storage.matmul(&data_f32, (b, m, n, k), layout, &rhs_l)?

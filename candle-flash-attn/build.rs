@@ -138,7 +138,6 @@ fn main() -> Result<()> {
         .arg("-U__CUDA_NO_BFLOAT16_CONVERSIONS__")
         .arg("--expt-relaxed-constexpr")
         .arg("--expt-extended-lambda")
-        .arg("--use_fast_math")
         .arg("--verbose")
         .arg(&header_hash_arg)
         .thread_percentage(0.5); // Use up to 50% of available threads

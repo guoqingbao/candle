@@ -1194,3 +1194,153 @@ pub fn flash_attn_varlen_alibi_windowed_softcap(
     };
     q.apply_op3(k, v, op)
 }
+
+/// Convert the batched paged-kvcache inputs to the variable-length paged
+/// layout that the kernel expects.
+///
+/// `q` is `[batch, seqlen_q, heads, dim]`, `k_cache`/`v_cache` are paged
+/// pools `[num_pages, page_block_size, kv_heads, dim]`, `context_lens` is
+/// `[batch]` (valid key/value tokens per sequence) and `block_table` is
+/// `[batch, max_blocks]`.
+fn kvcache_to_varlen(
+    q: &Tensor,
+    k_cache: &Tensor,
+    v_cache: &Tensor,
+    context_lens: &Tensor,
+    block_table: &Tensor,
+) -> Result<(Tensor, Tensor, Tensor, Tensor, usize, usize)> {
+    let (batch, seqlen_q, num_heads, head_size) = q.dims4()?;
+    let (num_pages, page_block_size, num_heads_k, k_head_size) = k_cache.dims4()?;
+    let (v_num_pages, v_page_block_size, v_num_heads_k, v_head_size) = v_cache.dims4()?;
+    if (num_pages, page_block_size, num_heads_k, k_head_size)
+        != (v_num_pages, v_page_block_size, v_num_heads_k, v_head_size)
+    {
+        candle::bail!("k_cache {:?} and v_cache {:?} shapes must match", k_cache.shape(), v_cache.shape());
+    }
+    if head_size != k_head_size {
+        candle::bail!("head size mismatch between q ({head_size}) and k_cache ({k_head_size})");
+    }
+    if num_heads % num_heads_k != 0 {
+        candle::bail!(
+            "number of k/v heads {num_heads_k} must divide number of query heads {num_heads}"
+        );
+    }
+    if page_block_size % 32 != 0 {
+        candle::bail!(
+            "paged flash-attn requires the k_cache page size to be a multiple of 32 (got {page_block_size})"
+        );
+    }
+
+    // Flatten the batched query to the varlen layout [batch*seqlen_q, heads, dim].
+    let q = q.contiguous()?.reshape((batch * seqlen_q, num_heads, head_size))?;
+
+    // Cumulative query lengths: [0, sq, 2*sq, ...] as u32 (the kernel reads u32).
+    let sq = Tensor::new(&[seqlen_q as u32], q.device())?;
+    let seqlens_q = Tensor::arange(0u32, (batch + 1) as u32, q.device())?.broadcast_mul(&sq)?;
+
+    // Cumulative key lengths from the per-sequence context lengths, with a
+    // leading zero: [0, cl0, cl0+cl1, ...].
+    let context_lens = context_lens.to_dtype(DType::U32)?;
+    let max_seqlen_k = context_lens.max_all()?.to_scalar::<u32>()? as usize;
+    // cumsum is implemented via a triangular matmul, which CUDA only supports
+    // for floating-point dtypes; the context lengths are small integers, so an
+    // f32 cumulative sum is exact before casting back to u32.
+    let cum_k = context_lens
+        .to_dtype(DType::F32)?
+        .cumsum(0)?
+        .to_dtype(DType::U32)?;
+    let zero = Tensor::from_vec(vec![0u32], (1,), q.device())?;
+    let seqlens_k = Tensor::cat(&[&zero, &cum_k], 0)?;
+
+    Ok((q, seqlens_q, seqlens_k, block_table.clone(), max_seqlen_k, page_block_size))
+}
+
+fn flash_attn_with_kvcache_impl(
+    q: &Tensor,
+    k_cache: &Tensor,
+    v_cache: &Tensor,
+    context_lens: &Tensor,
+    block_table: &Tensor,
+    softmax_scale: f32,
+    window_size_left: Option<usize>,
+    window_size_right: Option<usize>,
+    softcap: Option<f32>,
+) -> Result<Tensor> {
+    let (batch, seqlen_q, _, _) = q.dims4()?;
+    let (q, seqlens_q, seqlens_k, block_table, max_seqlen_k, page_block_size) =
+        kvcache_to_varlen(q, k_cache, v_cache, context_lens, block_table)?;
+    let out = flash_attn_varlen_paged_windowed(
+        &q,
+        k_cache,
+        v_cache,
+        &seqlens_q,
+        &seqlens_k,
+        &block_table,
+        None,
+        seqlen_q,
+        max_seqlen_k,
+        softmax_scale,
+        window_size_left,
+        window_size_right,
+        page_block_size,
+        softcap,
+    )?;
+    let (_, out_heads, out_dim) = out.dims3()?;
+    out.reshape((batch, seqlen_q, out_heads, out_dim))
+}
+
+/// Flash-attention decode over a paged key/value cache.
+///
+/// `q` has shape `(batch, seqlen_q, num_heads, head_size)` and
+/// `k_cache` / `v_cache` are paged pools of shape
+/// `(num_pages, page_block_size, num_kv_heads, head_size)`. `context_lens`
+/// holds the number of valid key/value tokens per sequence and `block_table`
+/// maps each sequence to its pages. This is a convenience wrapper over the
+/// paged variable-length kernel.
+pub fn flash_attn_with_kvcache(
+    q: &Tensor,
+    k_cache: &Tensor,
+    v_cache: &Tensor,
+    context_lens: &Tensor,
+    block_table: &Tensor,
+    softmax_scale: f32,
+) -> Result<Tensor> {
+    // Causal decode: the query only attends to keys at or before its position.
+    flash_attn_with_kvcache_impl(
+        q,
+        k_cache,
+        v_cache,
+        context_lens,
+        block_table,
+        softmax_scale,
+        None,
+        Some(0),
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Windowed, optionally soft-capped variant of [`flash_attn_with_kvcache`].
+pub fn flash_attn_with_kvcache_windowed_softcap(
+    q: &Tensor,
+    k_cache: &Tensor,
+    v_cache: &Tensor,
+    context_lens: &Tensor,
+    block_table: &Tensor,
+    softmax_scale: f32,
+    softcap: Option<f32>,
+    window_size_left: Option<usize>,
+    window_size_right: Option<usize>,
+) -> Result<Tensor> {
+    flash_attn_with_kvcache_impl(
+        q,
+        k_cache,
+        v_cache,
+        context_lens,
+        block_table,
+        softmax_scale,
+        window_size_left,
+        window_size_right,
+        softcap,
+    )
+}

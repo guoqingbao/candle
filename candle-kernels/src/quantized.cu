@@ -5894,3 +5894,322 @@ DEQUANTIZE_IQ(iq3_s)
 DEQUANTIZE_IQ(iq2_s)
 DEQUANTIZE_IQ(iq4_xs)
 DEQUANTIZE_IQ(iq1_m)
+
+// ===================== GPU quantization kernels =====================
+// Ported from guoqingbao/candle-main; the packing and level-search math match
+// Candle's CPU quantizers bit-for-bit.
+
+typedef struct {
+    half    d;             // super-block scales/mins
+    half    dmin;
+    uint8_t scales[3*QK_K/64];
+    uint8_t qs[QK_K/2];        // 4--bit quants
+} block_q4_K_;
+
+// Unpacks the 6-bit scale and 6-bit min for a sub-block.
+__device__ void get_scale_min_k4_(int j, const uint8_t* __restrict__ q, uint8_t* __restrict__ d, uint8_t* __restrict__ m) {
+    if (j < 4) {
+        *d = q[j] & 63;
+        *m = q[j + 4] & 63;
+    } else {
+        *d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+        *m = (q[j + 4] >> 4)  | ((q[j] >> 6) << 4);
+    }
+}
+
+// Canonical K-quant helper matching Candle's CPU `make_qkx1_quants`.
+// Rust f32::round() is ties-away-from-zero.  Do not use CUDA's generic
+// roundf here: its lowered instruction may use the device's tie-to-even mode
+// on exact half-way values, which changes Q6_K levels for regularly spaced
+// negative inputs.
+__device__ __forceinline__ int kquant_nearest_int(float x) {
+    return (int)(x >= 0.0f ? floorf(x + 0.5f) : ceilf(x - 0.5f));
+}
+
+__device__ void make_qkx1_quants_cuda(
+    const float* x, const int nmax, float* scale_out, float* min_out) {
+    int l[32] = {0};
+    float min_val = x[0];
+    float max_val = x[0];
+    for (int i = 1; i < 32; ++i) {
+        min_val = fminf(min_val, x[i]);
+        max_val = fmaxf(max_val, x[i]);
+    }
+    if (max_val == min_val) {
+        *scale_out = 0.0f;
+        *min_out = 0.0f;
+        return;
+    }
+    min_val = fminf(min_val, 0.0f);
+    float iscale = nmax / (max_val - min_val);
+    float scale = 1.0f / iscale;
+    for (int it = 0; it < 5; ++it) {
+        float sumlx = 0.0f;
+        float suml2 = 0.0f;
+        bool changed = false;
+        for (int i = 0; i < 32; ++i) {
+            int li = max(0, min(nmax, kquant_nearest_int(iscale * (x[i] - min_val))));
+            changed |= li != l[i];
+            l[i] = li;
+            sumlx += (x[i] - min_val) * li;
+            suml2 += li * li;
+        }
+        if (suml2 == 0.0f) {
+            *scale_out = 0.0f;
+            *min_out = 0.0f;
+            return;
+        }
+        scale = sumlx / suml2;
+        float sum = 0.0f;
+        for (int i = 0; i < 32; ++i) sum += x[i] - scale * l[i];
+        min_val = fminf(sum / 32.0f, 0.0f);
+        iscale = 1.0f / scale;
+        if (!changed) break;
+    }
+    *scale_out = scale;
+    *min_out = -min_val;
+}
+
+extern "C" __global__ void quantize_q4_k(
+    const float* __restrict__ x, void* __restrict__ y,
+    const int num_blocks, const int elem_count) {
+    const int block_id = blockIdx.x;
+    if (threadIdx.x != 0 || block_id >= num_blocks) return;
+    const float* x_block = x + block_id * QK_K;
+    block_q4_K_* y_block = reinterpret_cast<block_q4_K_*>(y) + block_id;
+
+    float scales_f[8], mins_f[8];
+    for (int i = 0; i < 8; ++i) {
+        make_qkx1_quants_cuda(x_block + i * 32, 15, &scales_f[i], &mins_f[i]);
+    }
+    float max_scale = 0.0f, max_min = 0.0f;
+    for (int i = 0; i < 8; ++i) {
+        max_scale = fmaxf(max_scale, scales_f[i]);
+        max_min = fmaxf(max_min, mins_f[i]);
+    }
+    const float inv_scale = max_scale > 0.0f ? 63.0f / max_scale : 0.0f;
+    const float inv_min = max_min > 0.0f ? 63.0f / max_min : 0.0f;
+    uint8_t packed[K_SCALE_SIZE] = {0};
+    for (int j = 0; j < 8; ++j) {
+        const uint8_t ls = (uint8_t)min(63, kquant_nearest_int(inv_scale * scales_f[j]));
+        const uint8_t lm = (uint8_t)min(63, kquant_nearest_int(inv_min * mins_f[j]));
+        if (j < 4) {
+            packed[j] = ls;
+            packed[j + 4] = lm;
+        } else {
+            packed[j + 4] = (ls & 0xF) | ((lm & 0xF) << 4);
+            packed[j - 4] |= (ls >> 4) << 6;
+            packed[j] |= (lm >> 4) << 6;
+        }
+    }
+    for (int j = 0; j < K_SCALE_SIZE; ++j) y_block->scales[j] = packed[j];
+    y_block->d = __float2half(max_scale / 63.0f);
+    y_block->dmin = __float2half(max_min / 63.0f);
+
+    uint8_t l[QK_K] = {0};
+    const int valid = elem_count - block_id * QK_K;
+    for (int j = 0; j < 8; ++j) {
+        uint8_t sc, mn;
+        get_scale_min_k4_(j, packed, &sc, &mn);
+        const float d = __half2float(y_block->d) * sc;
+        const float dm = __half2float(y_block->dmin) * mn;
+        if (d != 0.0f) {
+            for (int ii = 0; ii < 32; ++ii) {
+                const int idx = j * 32 + ii;
+                const float value = idx < valid ? x_block[idx] : 0.0f;
+                l[idx] = (uint8_t)max(0, min(15, kquant_nearest_int((value + dm) / d)));
+            }
+        }
+    }
+    for (int j = 0; j < QK_K; j += 64) {
+        const int offset = (j / 64) * 32;
+        for (int i = 0; i < 32; ++i) y_block->qs[offset + i] = l[j + i] | (l[j + 32 + i] << 4);
+    }
+}
+
+// CUDA kernel for quantizing a matrix of floats to the Q8_0 format.
+//
+// x is a contiguous row-major f32 matrix; kx_padded must be a multiple of
+// QK8_0 and defines the destination row stride in blocks.
+extern "C" __global__ void quantize_q8_0(
+    const float * __restrict__ x,
+    void * __restrict__ y,
+    const int k,
+    const int kx_padded
+) {
+    // blockIdx.x is the block index within the row, blockIdx.y the row, and
+    // threadIdx.x the element within the 32-element block.
+    const int block_idx = blockIdx.x;
+    const int row_idx   = blockIdx.y;
+    const int tid       = threadIdx.x;
+
+    const float * const x_block_start = x + (size_t)row_idx * k + (size_t)block_idx * QK8_0;
+
+    const size_t dst_row_size_bytes = (size_t)(kx_padded / QK8_0) * sizeof(block_q8_0);
+    block_q8_0 * const y_block = (block_q8_0 *)((uint8_t*)y + (size_t)row_idx * dst_row_size_bytes) + block_idx;
+
+    const int current_idx_in_row = block_idx * QK8_0 + tid;
+
+    __shared__ float sdata[QK8_0];
+    if (current_idx_in_row < k) {
+        sdata[tid] = fabsf(x_block_start[tid]);
+    } else {
+        sdata[tid] = 0.0f; // Padding threads must participate with a neutral value.
+    }
+    __syncthreads();
+
+    for (int s = QK8_0 / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            sdata[tid] = fmaxf(sdata[tid], sdata[tid + s]);
+        }
+        __syncthreads();
+    }
+
+    __shared__ float d_shared;
+    if (tid == 0) {
+        const float amax = sdata[0];
+        // Matches the CPU implementation: d = 0 when amax is 0, else amax/127.
+        d_shared = amax / 127.0f;
+        y_block->d = __float2half(d_shared);
+    }
+    __syncthreads();
+
+    const float iscale = (d_shared != 0.0f) ? 1.0f / d_shared : 0.0f;
+    if (current_idx_in_row < k) {
+        const float val = x_block_start[tid];
+        y_block->qs[tid] = roundf(val * iscale);
+    } else {
+        y_block->qs[tid] = 0; // Write 0 for padded elements.
+    }
+}
+
+// Canonical Q6_K quantization matching Candle's CPU make_qx_quants(16,32,1).
+__device__ float make_qx_quants_q6_cuda(const float* x, int8_t* levels) {
+    float max_value = 0.0f, amax = 0.0f;
+    for (int i = 0; i < 16; ++i) {
+        const float value = x[i];
+        if (fabsf(value) > amax) { amax = fabsf(value); max_value = value; }
+    }
+    if (amax == 0.0f) {
+        for (int i = 0; i < 16; ++i) levels[i] = 32;
+        return 0.0f;
+    }
+    // Keep the CPU reference's scalar f32 operation order.  Allowing the
+    // compiler to contract these expressions into FMAs changes the discrete
+    // level-search decisions on near-boundary Q6_K sub-blocks.
+    float iscale = __fdiv_rn(-32.0f, max_value);
+    float sumlx = 0.0f, suml2 = 0.0f;
+    for (int i = 0; i < 16; ++i) {
+        int l = max(-32, min(31, kquant_nearest_int(iscale * x[i])));
+        levels[i] = (int8_t)(l + 32);
+        const float w = __fmul_rn(x[i], x[i]);
+        // Candle's CPU make_qx_quants uses the weighted least-squares
+        // numerator w*x*l (rmse_type=1 means w=x*x).  Omitting the x here
+        // changes every sub-block scale and produces materially wrong Q6_K
+        // tensors even though the packed layout is otherwise valid.
+        sumlx = __fadd_rn(sumlx, __fmul_rn(__fmul_rn(w, x[i]), (float)l));
+        suml2 = __fadd_rn(suml2, __fmul_rn(__fmul_rn(w, (float)l), (float)l));
+    }
+    float scale = suml2 != 0.0f ? __fdiv_rn(sumlx, suml2) : 0.0f;
+    float best = __fmul_rn(scale, sumlx);
+    for (int it = 0; it < 3 && scale != 0.0f; ++it) {
+        iscale = __fdiv_rn(1.0f, scale);
+        float slx = 0.0f, sl2 = 0.0f;
+        bool changed = false;
+        for (int i = 0; i < 16; ++i) {
+            const int old_l = (int)levels[i] - 32;
+            const int l = max(-32, min(31, kquant_nearest_int(iscale * x[i])));
+            changed |= l != old_l;
+            const float w = __fmul_rn(x[i], x[i]);
+            slx = __fadd_rn(slx, __fmul_rn(__fmul_rn(w, x[i]), (float)l));
+            sl2 = __fadd_rn(sl2, __fmul_rn(__fmul_rn(w, (float)l), (float)l));
+        }
+        if (!changed || sl2 == 0.0f || __fmul_rn(slx, slx) <= __fmul_rn(best, sl2)) break;
+        for (int i = 0; i < 16; ++i) {
+            levels[i] = (int8_t)(32 + max(-32, min(31, kquant_nearest_int(iscale * x[i]))));
+        }
+        sumlx = slx;
+        suml2 = sl2;
+        scale = __fdiv_rn(sumlx, suml2);
+        best = __fmul_rn(scale, sumlx);
+    }
+    for (int it = 0; it < 5 && suml2 != 0.0f; ++it) {
+        int changed_count = 0;
+        for (int i = 0; i < 16; ++i) {
+            const float w = __fmul_rn(x[i], x[i]);
+            const int old_l = (int)levels[i] - 32;
+            float slx = __fsub_rn(sumlx, __fmul_rn(__fmul_rn(w, x[i]), (float)old_l));
+            float sl2 = __fsub_rn(suml2, __fmul_rn(__fmul_rn(w, (float)old_l), (float)old_l));
+            if (slx > 0.0f) {
+                int new_l = max(-32, min(31, kquant_nearest_int(__fdiv_rn(__fmul_rn(x[i], sl2), slx))));
+                if (new_l != old_l) {
+                    slx = __fadd_rn(slx, __fmul_rn(__fmul_rn(w, x[i]), (float)new_l));
+                    sl2 = __fadd_rn(sl2, __fmul_rn(__fmul_rn(w, (float)new_l), (float)new_l));
+                    if (sl2 > 0.0f &&
+                        __fmul_rn(__fmul_rn(slx, slx), suml2) >
+                            __fmul_rn(__fmul_rn(sumlx, sumlx), sl2)) {
+                        levels[i] = (int8_t)(new_l + 32);
+                        sumlx = slx;
+                        suml2 = sl2;
+                        scale = __fdiv_rn(sumlx, suml2);
+                        best = __fmul_rn(scale, sumlx);
+                        changed_count++;
+                    }
+                }
+            }
+        }
+        if (changed_count == 0) break;
+    }
+    return scale;
+}
+
+extern "C" __global__ void quantize_q6_k(
+    const float* __restrict__ xx, void* __restrict__ vy, int n, int k) {
+    const int i_block = blockIdx.x;
+    const int i_row = blockIdx.y;
+    if (threadIdx.x != 0 || i_row >= n || i_block >= k / QK_K) return;
+    const float* x = xx + i_row * k + i_block * QK_K;
+    block_q6_K* y = ((block_q6_K*)vy) + i_row * (k / QK_K) + i_block;
+
+    int8_t levels[QK_K];
+    float sub_scales[QK_K / 16];
+    float max_scale = 0.0f, max_abs_scale = 0.0f;
+    for (int ib = 0; ib < QK_K / 16; ++ib) {
+        sub_scales[ib] = make_qx_quants_q6_cuda(x + ib * 16, levels + ib * 16);
+        if (fabsf(sub_scales[ib]) > max_abs_scale) {
+            max_abs_scale = fabsf(sub_scales[ib]);
+            max_scale = sub_scales[ib];
+        }
+    }
+    if (max_scale == 0.0f) {
+        y->d = __float2half(0.0f);
+        for (int i = 0; i < QK_K / 16; ++i) y->scales[i] = 0;
+    } else {
+        const float iscale = __fdiv_rn(-128.0f, max_scale);
+        y->d = __float2half(__fdiv_rn(1.0f, iscale));
+        for (int i = 0; i < QK_K / 16; ++i) {
+            y->scales[i] = (int8_t)min(127, kquant_nearest_int(iscale * sub_scales[i]));
+        }
+        for (int j = 0; j < QK_K / 16; ++j) {
+            const float d = __half2float(y->d) * y->scales[j];
+            if (d == 0.0f) continue;
+            for (int i = 0; i < 16; ++i) {
+                const int q = max(-32, min(31, kquant_nearest_int(x[j * 16 + i] / d)));
+                levels[j * 16 + i] = (int8_t)(q + 32);
+            }
+        }
+    }
+    for (int j = 0; j < QK_K; j += 128) {
+        for (int i = 0; i < 32; ++i) {
+            const int q1 = levels[j + i];
+            const int q2 = levels[j + i + 32];
+            const int q3 = levels[j + i + 64];
+            const int q4 = levels[j + i + 96];
+            const int ql = (j / 2) + i;
+            y->ql[ql] = (q1 & 0xF) | ((q3 & 0xF) << 4);
+            y->ql[ql + 32] = (q2 & 0xF) | ((q4 & 0xF) << 4);
+            y->qh[(j / 4) + i] = ((q1 >> 4) & 3) | (((q2 >> 4) & 3) << 2) |
+                                 (((q3 >> 4) & 3) << 4) | (((q4 >> 4) & 3) << 6);
+        }
+    }
+}

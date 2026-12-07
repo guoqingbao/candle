@@ -2007,3 +2007,26 @@ fn test_cuda_device() -> Result<Device> {
     }
     Device::new_cuda(0)
 }
+
+#[test]
+fn gpu_quantize_matches_cpu_byte_exact() -> Result<()> {
+    use quantized::QTensor;
+    let dev = test_cuda_device()?;
+    if dev.is_cpu() {
+        return Ok(());
+    }
+    // A fixed input so CPU and GPU quantize the identical f32 values.
+    let values: Vec<f32> = (0..2048).map(|i| (i % 97) as f32 * 0.01 - 0.5).collect();
+    let w_cpu = Tensor::from_vec(values.clone(), (2048,), &Device::Cpu)?;
+    let w_gpu = w_cpu.to_device(&dev)?;
+    for dtype in [GgmlDType::Q4_0, GgmlDType::Q4K, GgmlDType::Q6K, GgmlDType::Q8_0] {
+        let q_cpu = QTensor::quantize(&w_cpu, dtype)?;
+        let q_gpu = QTensor::quantize(&w_gpu, dtype)?;
+        assert_eq!(
+            q_gpu.data()?.into_owned(),
+            q_cpu.data()?.into_owned(),
+            "{dtype:?} GPU quantize must be byte-identical to CPU"
+        );
+    }
+    Ok(())
+}

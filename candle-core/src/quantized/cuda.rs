@@ -102,6 +102,78 @@ fn quantize_q8_1(
     Ok(())
 }
 
+fn quantize_q4_k(
+    src: &CudaView<f32>,
+    dst: &mut CudaSlice<u8>,
+    elem_count: usize,
+    dev: &CudaDevice,
+) -> Result<()> {
+    let kx_padded = pad(elem_count, MATRIX_ROW_PADDING);
+    let num_blocks = ceil_div(kx_padded, CUDA_QUANTIZE_BLOCK_SIZE);
+    let func = dev.get_or_load_func("quantize_q4_k", &candle_kernels::QUANTIZED)?;
+    let cfg = cudarc::driver::LaunchConfig {
+        // The canonical K-quant search is implemented per 256-value block, so
+        // launch one thread per block.
+        grid_dim: (num_blocks as u32, 1, 1),
+        block_dim: (1, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let mut builder = func.builder();
+    builder.arg(src);
+    builder.arg(dst);
+    barg!(builder, num_blocks as i32, elem_count as i32);
+    unsafe { builder.launch(cfg) }.w()?;
+    Ok(())
+}
+
+fn quantize_q6_k(
+    src: &CudaView<f32>,
+    dst: &mut CudaSlice<u8>,
+    elem_count: usize,
+    dev: &CudaDevice,
+) -> Result<()> {
+    assert!(
+        elem_count % CUDA_QUANTIZE_BLOCK_SIZE == 0,
+        "invalid tensor for quantization!"
+    );
+    let nb_k = elem_count / CUDA_QUANTIZE_BLOCK_SIZE;
+    let func = dev.get_or_load_func("quantize_q6_k", &candle_kernels::QUANTIZED)?;
+    let cfg = cudarc::driver::LaunchConfig {
+        grid_dim: (nb_k as u32, 1, 1),
+        block_dim: (1, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let mut builder = func.builder();
+    builder.arg(src);
+    builder.arg(dst);
+    barg!(builder, 1i32, elem_count as i32);
+    unsafe { builder.launch(cfg) }.w()?;
+    Ok(())
+}
+
+fn quantize_q8_0(
+    src: &CudaView<f32>,
+    dst: &mut CudaSlice<u8>,
+    k: usize,
+    ky: usize,
+    dev: &CudaDevice,
+) -> Result<()> {
+    let kx_padded = pad(k, GgmlDType::Q8_0.block_size());
+    let num_blocks_per_row = ceil_div(kx_padded, GgmlDType::Q8_0.block_size());
+    let func = dev.get_or_load_func("quantize_q8_0", &candle_kernels::QUANTIZED)?;
+    let cfg = cudarc::driver::LaunchConfig {
+        grid_dim: (num_blocks_per_row as u32, ky as u32, 1),
+        block_dim: (GgmlDType::Q8_0.block_size() as u32, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let mut builder = func.builder();
+    builder.arg(src);
+    builder.arg(dst);
+    barg!(builder, k as i32, kx_padded as i32);
+    unsafe { builder.launch(cfg) }.w()?;
+    Ok(())
+}
+
 fn dequantize_f32(
     data: &PaddedCudaSlice,
     dtype: GgmlDType,
@@ -799,11 +871,27 @@ impl QCudaStorage {
     }
 
     pub fn quantize(&mut self, src: &CudaStorage) -> Result<()> {
-        // Run the quantization on cpu.
         let src = match &src.slice {
-            crate::cuda_backend::CudaStorageSlice::F32(data) => self.device.clone_dtoh(data)?,
+            crate::cuda_backend::CudaStorageSlice::F32(data) => {
+                // Native GPU quantization kernels avoid a round trip to the
+                // host for the supported dtypes.
+                if self.dtype == GgmlDType::Q4K {
+                    return quantize_q4_k(&data.as_view(), &mut self.data.inner, data.len(), &self.device);
+                }
+                if self.dtype == GgmlDType::Q6K {
+                    return quantize_q6_k(&data.as_view(), &mut self.data.inner, data.len(), &self.device);
+                }
+                if self.dtype == GgmlDType::Q8_0 {
+                    return quantize_q8_0(&data.as_view(), &mut self.data.inner, data.len(), 1, &self.device);
+                }
+                if self.dtype == GgmlDType::Q8_1 {
+                    return quantize_q8_1(&data.as_view(), &mut self.data.inner, data.len(), 1, &self.device);
+                }
+                self.device.clone_dtoh(data)?
+            }
             _ => crate::bail!("only f32 can be quantized"),
         };
+        // Run the quantization on cpu.
         let src_len = src.len();
         let src = crate::Storage::Cpu(crate::CpuStorage::F32(src));
         let mut qcpu_storage = crate::Device::Cpu.qzeros(src_len, self.dtype)?;

@@ -131,6 +131,20 @@ fn dequantize_f32(
         GgmlDType::Q5K => ("dequantize_block_q5_K_f32", true, 64, nb),
         GgmlDType::Q6K => ("dequantize_block_q6_K_f32", true, 64, nb),
         GgmlDType::Q8K => ("dequantize_block_q8_K_f32", true, 32, nb),
+        GgmlDType::IQ2_XXS => ("dequantize_block_iq2_xxs_f32", true, 32, nb),
+        GgmlDType::IQ2_XS => ("dequantize_block_iq2_xs_f32", true, 32, nb),
+        GgmlDType::IQ3_XXS => ("dequantize_block_iq3_xxs_f32", true, 32, nb),
+        GgmlDType::IQ1_S => ("dequantize_block_iq1_s_f32", true, 32, nb),
+        GgmlDType::IQ4_NL => (
+            "dequantize_block_iq4_nl_f32",
+            true,
+            32,
+            ceil_div(elem_count, GgmlDType::IQ4_NL.block_size()),
+        ),
+        GgmlDType::IQ3_S => ("dequantize_block_iq3_s_f32", true, 32, nb),
+        GgmlDType::IQ2_S => ("dequantize_block_iq2_s_f32", true, 32, nb),
+        GgmlDType::IQ4_XS => ("dequantize_block_iq4_xs_f32", true, 32, nb),
+        GgmlDType::IQ1_M => ("dequantize_block_iq1_m_f32", true, 32, nb),
         _ => crate::bail!("unsupported dtype for dequantize {dtype:?}"),
     };
     let func = dev.get_or_load_func(kernel_name, &candle_kernels::QUANTIZED)?;
@@ -191,6 +205,20 @@ fn dequantize_f16(
         GgmlDType::Q5K => ("dequantize_block_q5_K_f16", true, 64, nb),
         GgmlDType::Q6K => ("dequantize_block_q6_K_f16", true, 64, nb),
         GgmlDType::Q8K => ("dequantize_block_q8_K_f16", true, 32, nb),
+        GgmlDType::IQ2_XXS => ("dequantize_block_iq2_xxs_f16", true, 32, nb),
+        GgmlDType::IQ2_XS => ("dequantize_block_iq2_xs_f16", true, 32, nb),
+        GgmlDType::IQ3_XXS => ("dequantize_block_iq3_xxs_f16", true, 32, nb),
+        GgmlDType::IQ1_S => ("dequantize_block_iq1_s_f16", true, 32, nb),
+        GgmlDType::IQ4_NL => (
+            "dequantize_block_iq4_nl_f16",
+            true,
+            32,
+            ceil_div(elem_count, GgmlDType::IQ4_NL.block_size()),
+        ),
+        GgmlDType::IQ3_S => ("dequantize_block_iq3_s_f16", true, 32, nb),
+        GgmlDType::IQ2_S => ("dequantize_block_iq2_s_f16", true, 32, nb),
+        GgmlDType::IQ4_XS => ("dequantize_block_iq4_xs_f16", true, 32, nb),
+        GgmlDType::IQ1_M => ("dequantize_block_iq1_m_f16", true, 32, nb),
         _ => crate::bail!("unsupported dtype for dequantize {dtype:?}"),
     };
     let func = dev.get_or_load_func(kernel_name, &candle_kernels::QUANTIZED)?;

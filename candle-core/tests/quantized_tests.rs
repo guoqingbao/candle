@@ -1819,6 +1819,42 @@ fn iq4_xs_dequant_exact_values() -> Result<()> {
     Ok(())
 }
 
+fn iq4_xs_gpu_dequant(dev: &Device) -> Result<()> {
+    use quantized::{QStorage, QuantizedType};
+    if !dev.is_cuda() {
+        return Ok(());
+    }
+    // Controlled IQ4_XS block: d=1.0, all scales zero (scale=-32), qs[124]=0x0F.
+    // Byte layout: d(2) | scales_h(2) | scales_l(4) | qs(128) = 136 bytes.
+    let mut bytes = vec![0u8; 136];
+    bytes[0..2].copy_from_slice(&half::f16::from_f32(1.0).to_bits().to_le_bytes());
+    bytes[132] = 0x0F; // qs[124]
+    // CPU oracle (S5): v[236] = -3616, v[252] = 4064, all else 4064.
+    let cpu = GgmlDType::IQ4_XS.from_data(std::borrow::Cow::Owned(bytes.clone()));
+    let cpu_out = cpu.dequantize(256)?;
+    let gpu_storage = QStorage::from_data(std::borrow::Cow::Owned(bytes), dev, GgmlDType::IQ4_XS)?;
+    let qt = quantized::QTensor::new(gpu_storage, (256,))?;
+    let gpu_out = qt.dequantize(dev)?.to_vec1::<f32>()?;
+    if let candle_core::CpuStorage::F32(cpu_f32) = cpu_out {
+        assert_eq!(
+            gpu_out, cpu_f32,
+            "GPU IQ4_XS dequant must match the CPU oracle exactly"
+        );
+        assert_eq!(cpu_f32[236], -3616.0, "IQ4_XS low nibble at base 236");
+        assert_eq!(cpu_f32[252], 4064.0, "IQ4_XS high nibble at base 252");
+    } else {
+        panic!("expected f32 cpu dequant storage");
+    }
+    Ok(())
+}
+
+test_device!(
+    iq4_xs_gpu_dequant,
+    iq4_xs_gpu_dequant_cpu,
+    iq4_xs_gpu_dequant_cuda,
+    iq4_xs_gpu_dequant_metal
+);
+
 #[test]
 fn iq_types_load_and_round_trip() -> Result<()> {
     use quantized::QuantizedType;

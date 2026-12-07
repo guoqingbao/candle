@@ -1957,6 +1957,7 @@ fn iq_types_load_and_round_trip() -> Result<()> {
 }
 
 #[test]
+#[cfg(feature = "cuda")]
 fn qtensor_cat_rows_cuda() -> Result<()> {
     use quantized::QTensor;
     let dev = test_cuda_device()?;
@@ -1981,6 +1982,7 @@ fn qtensor_cat_rows_cuda() -> Result<()> {
 }
 
 #[test]
+#[cfg(feature = "cuda")]
 fn qtensor_from_cpu_data_cuda() -> Result<()> {
     use quantized::QTensor;
     let dev = test_cuda_device()?;
@@ -1999,6 +2001,7 @@ fn qtensor_from_cpu_data_cuda() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "cuda")]
 fn test_cuda_device() -> Result<Device> {
     let count = cudarc::driver::safe::CudaContext::device_count()
         .map_err(candle_core::cuda::CudaError::from)?;
@@ -2009,6 +2012,7 @@ fn test_cuda_device() -> Result<Device> {
 }
 
 #[test]
+#[cfg(feature = "cuda")]
 fn gpu_quantize_matches_cpu_byte_exact() -> Result<()> {
     use quantized::QTensor;
     let dev = test_cuda_device()?;
@@ -2028,5 +2032,49 @@ fn gpu_quantize_matches_cpu_byte_exact() -> Result<()> {
             "{dtype:?} GPU quantize must be byte-identical to CPU"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn quantize_owned_matches_quantize() -> Result<()> {
+    use quantized::QTensor;
+    let w = Tensor::rand(-1.0, 1.0, (8, 256), &Device::Cpu)?;
+    let a = QTensor::quantize(&w, GgmlDType::Q4_0)?;
+    let b = QTensor::quantize_owned(w.clone(), GgmlDType::Q4_0)?;
+    assert_eq!(a.data()?.into_owned(), b.data()?.into_owned());
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "cuda")]
+fn supports_native_quantize_reports_devices() -> Result<()> {
+    use quantized::QTensor;
+    // CPU quantizes every dtype in place.
+    assert!(QTensor::supports_native_quantize(&Device::Cpu, GgmlDType::Q4_0));
+    assert!(QTensor::supports_native_quantize(&Device::Cpu, GgmlDType::IQ2_XXS));
+    // CUDA only has native quantize kernels for the K-quants and Q8_0.
+    let cuda = test_cuda_device()?;
+    if !cuda.is_cpu() {
+        assert!(QTensor::supports_native_quantize(&cuda, GgmlDType::Q4K));
+        assert!(QTensor::supports_native_quantize(&cuda, GgmlDType::Q8_0));
+        assert!(!QTensor::supports_native_quantize(&cuda, GgmlDType::Q4_0));
+        assert!(!QTensor::supports_native_quantize(&cuda, GgmlDType::IQ2_XXS));
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "cuda")]
+fn quantize_on_device_cuda_matches_cpu() -> Result<()> {
+    use quantized::QTensor;
+    let dev = test_cuda_device()?;
+    if dev.is_cpu() {
+        return Ok(());
+    }
+    let w = Tensor::rand(-1.0, 1.0, (8, 256), &Device::Cpu)?;
+    let on_dev = QTensor::quantize_on_device(&w, GgmlDType::Q4_0, &dev)?;
+    let cpu = QTensor::quantize(&w, GgmlDType::Q4_0)?;
+    assert_eq!(on_dev.data()?.into_owned(), cpu.data()?.into_owned());
+    assert_eq!(on_dev.device().location(), dev.location());
     Ok(())
 }

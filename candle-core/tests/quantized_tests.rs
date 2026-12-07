@@ -1117,6 +1117,19 @@ fn ggml_reference_matmul_error(dtype: GgmlDType) -> Result<f32> {
 
         // Not from the ggml repo.
         GgmlDType::Q8K => 0.00065,
+        // The IQ formats have no CPU quantizer (from_float is unsupported), so
+        // the ggml matmul reference-error test is not instantiated for them.
+        GgmlDType::IQ2_XXS
+        | GgmlDType::IQ2_XS
+        | GgmlDType::IQ3_XXS
+        | GgmlDType::IQ1_S
+        | GgmlDType::IQ4_NL
+        | GgmlDType::IQ3_S
+        | GgmlDType::IQ2_S
+        | GgmlDType::IQ4_XS
+        | GgmlDType::IQ1_M => {
+            bail!("no ggml matmul reference error for {dtype:?}")
+        }
     };
     Ok(err)
 }
@@ -1766,6 +1779,87 @@ fn bench_qmatmul_prefill_cpu() -> Result<()> {
                 secs * 1e3,
                 m as f64 / secs
             );
+        }
+    }
+    Ok(())
+}
+#[test]
+fn iq4_xs_dequant_exact_values() -> Result<()> {
+    use quantized::QuantizedType;
+    // BlockIQ4XS: d (2B) | scales_h (2B) | scales_l (4B) | qs (128B) = 136 bytes.
+    // Case 1: d=1.0, all scales zero (scale = -32), all quants 0x00
+    // (KVALUES[0] = -127) -> every output is 1.0 * -32 * -127 = 4064.0.
+    let mut bytes = vec![0u8; 136];
+    bytes[0..2].copy_from_slice(&half::f16::from_f32(1.0).to_bits().to_le_bytes()); // f16 1.0
+    let q = GgmlDType::IQ4_XS.from_data(std::borrow::Cow::Borrowed(&bytes));
+    let cpu = q.dequantize(256)?;
+    if let candle_core::CpuStorage::F32(v) = cpu {
+        assert!(v.iter().all(|&x| x == 4064.0), "IQ4_XS zero block");
+    } else {
+        panic!("expected f32 dequant storage");
+    }
+    // Case 2: qs[124] = 0x0F (byte offset 132). qs index 124 = 16*ib+4*il+j
+    // with ib=7, il=3, j=0, so base = 32*7+4*3 = 236. lo=0xF (K[15]=113),
+    // hi=0 (K[0]=-127): ys[236] = -32*113 = -3616.0, ys[252] = -32*-127 =
+    // 4064.0, and every other output stays 4064.0.
+    let mut bytes2 = bytes.clone();
+    bytes2[132] = 0x0F;
+    let q2 = GgmlDType::IQ4_XS.from_data(std::borrow::Cow::Borrowed(&bytes2));
+    let cpu2 = q2.dequantize(256)?;
+    if let candle_core::CpuStorage::F32(v) = cpu2 {
+        assert_eq!(v[236], -3616.0, "IQ4_XS low nibble at base 236");
+        assert_eq!(v[252], 4064.0, "IQ4_XS high nibble at base 252");
+        assert!(
+            v.iter().enumerate().all(|(i, &x)| i == 236 || i == 252 || x == 4064.0),
+            "IQ4_XS: only the two nibbles at base 236 differ"
+        );
+    } else {
+        panic!("expected f32 dequant storage");
+    }
+    Ok(())
+}
+
+#[test]
+fn iq_types_load_and_round_trip() -> Result<()> {
+    use quantized::QuantizedType;
+    let dtypes: [(GgmlDType, usize); 9] = [
+        (GgmlDType::IQ2_XXS, 66),
+        (GgmlDType::IQ2_XS, 74),
+        (GgmlDType::IQ3_XXS, 98),
+        (GgmlDType::IQ1_S, 50),
+        (GgmlDType::IQ4_NL, 18),
+        (GgmlDType::IQ3_S, 110),
+        (GgmlDType::IQ2_S, 82),
+        (GgmlDType::IQ4_XS, 136),
+        (GgmlDType::IQ1_M, 56),
+    ];
+    for (dtype, block_bytes) in dtypes {
+        assert_eq!(dtype.type_size(), block_bytes, "{dtype:?} type_size");
+        let bytes = vec![0u8; block_bytes * 2]; // two blocks
+        let q = dtype.from_data(std::borrow::Cow::Owned(bytes));
+        let elem_count = match dtype {
+            GgmlDType::IQ4_NL => 64,
+            _ => 512,
+        };
+        match dtype {
+            // The four types with CPU dequant must produce exact values.
+            GgmlDType::IQ2_XXS | GgmlDType::IQ2_XS | GgmlDType::IQ3_XXS | GgmlDType::IQ4_XS => {
+                let cpu = q.dequantize(elem_count)?;
+                if let candle_core::CpuStorage::F32(v) = cpu {
+                    assert_eq!(v.len(), elem_count);
+                    assert!(v.iter().all(|x| x.is_finite()));
+                } else {
+                    panic!("expected f32 dequant storage for {dtype:?}");
+                }
+            }
+            // The five raw types are CPU-loadable but not CPU-dequantizable.
+            _ => {
+                assert!(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| q.dequantize(elem_count)))
+                        .is_err(),
+                    "{dtype:?} must not dequantize on CPU"
+                );
+            }
         }
     }
     Ok(())

@@ -691,6 +691,15 @@ impl QCudaStorage {
             GgmlDType::Q5K => deq::<crate::quantized::BlockQ5K>(&buffer, block_len, &mut out),
             GgmlDType::Q6K => deq::<crate::quantized::BlockQ6K>(&buffer, block_len, &mut out),
             GgmlDType::Q8K => deq::<crate::quantized::BlockQ8K>(&buffer, block_len, &mut out),
+            GgmlDType::IQ2_XXS => deq::<crate::quantized::BlockIQ2XXS>(&buffer, block_len, &mut out),
+            GgmlDType::IQ2_XS => deq::<crate::quantized::BlockIQ2XS>(&buffer, block_len, &mut out),
+            GgmlDType::IQ3_XXS => deq::<crate::quantized::BlockIQ3XXS>(&buffer, block_len, &mut out),
+            GgmlDType::IQ1_S => deq::<crate::quantized::BlockIQ1S>(&buffer, block_len, &mut out),
+            GgmlDType::IQ4_NL => deq::<crate::quantized::BlockIQ4NL>(&buffer, block_len, &mut out),
+            GgmlDType::IQ3_S => deq::<crate::quantized::BlockIQ3S>(&buffer, block_len, &mut out),
+            GgmlDType::IQ2_S => deq::<crate::quantized::BlockIQ2S>(&buffer, block_len, &mut out),
+            GgmlDType::IQ4_XS => deq::<crate::quantized::BlockIQ4XS>(&buffer, block_len, &mut out),
+            GgmlDType::IQ1_M => deq::<crate::quantized::BlockIQ1M>(&buffer, block_len, &mut out),
         }
 
         self.device

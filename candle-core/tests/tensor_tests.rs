@@ -2549,7 +2549,7 @@ mod copy_tests {
 mod reduce_empty_tests {
     use candle_core::{Device, Result, Tensor};
 
-    fn cuda_device() -> Result<Device> {
+    pub fn cuda_device() -> Result<Device> {
         let count = cudarc::driver::safe::CudaContext::device_count()
             .map_err(candle_core::cuda::CudaError::from)?;
         if count < 1 {
@@ -2607,6 +2607,42 @@ mod reduce_empty_tests {
         }
         let t = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], (4,), &device)?;
         assert_eq!(t.sum_all()?.to_scalar::<f32>()?, 10.0);
+        Ok(())
+    }
+}
+
+#[cfg(feature = "cuda")]
+mod f16_sum_precision_tests {
+    use super::reduce_empty_tests::cuda_device;
+    use candle_core::{DType, Result, Tensor};
+
+    // A long sum of small f16 values: f16 accumulation drifts, f32
+    // accumulation (the new fast_sum_f16 path) stays accurate. The result is
+    // emitted in f16, so it is checked against the exact f32 reference within
+    // f16 output rounding (~1e-3 relative).
+    #[test]
+    fn f16_long_sum_matches_f32_reference() -> Result<()> {
+        let device = cuda_device()?;
+        if device.is_cpu() {
+            return Ok(());
+        }
+        const N: usize = 65536;
+        // Values in [0, 1/1024): each is exactly representable in f16. The
+        // exact sum (~32736) is within f16 range. Sequential f16
+        // accumulation of these drifts; f32 accumulation does not.
+        let data: Vec<f32> = (0..N).map(|i| (i % 1024) as f32 / 1024.0).collect();
+        let reference: f64 = data.iter().map(|&x| x as f64).sum();
+
+        let t = Tensor::from_vec(data, (N,), &device)?;
+        let t = t.to_dtype(DType::F16)?;
+        let got = t.sum_all()?.to_dtype(DType::F32)?.to_scalar::<f32>()?;
+
+        // Within f16 output rounding of the exact sum.
+        let rel = (got as f64 - reference).abs() / reference;
+        assert!(
+            rel < 2e-3,
+            "f16 long sum (f32-accumulated) diverged from exact reference: got {got}, want {reference}, rel {rel}"
+        );
         Ok(())
     }
 }

@@ -103,6 +103,42 @@ fast_sum(const size_t src_numel, const size_t el_to_sum_per_block,
     dst[dst_id] = shr[0];
 }
 
+// f16 sum that accumulates in f32 to avoid half-precision drift over long
+// reductions (e.g. the sum-of-squares in rms_norm).
+#if __CUDA_ARCH__ >= 530
+__device__ void
+fast_sum_f16_acc(const size_t src_numel, const size_t el_to_sum_per_block,
+                 const size_t num_dims, const size_t *info,
+                 const __half *src, __half *dst) {
+  const size_t *dims = info;
+  const size_t *strides = info + num_dims;
+
+  __shared__ float shr[BLOCK_SIZE];
+  size_t tid = threadIdx.x;
+  size_t dst_id = blockIdx.x;
+
+  shr[tid] = 0.0f;
+  size_t start_idx = dst_id * el_to_sum_per_block;
+  size_t stop_idx = min(start_idx + el_to_sum_per_block, src_numel);
+  size_t idx = start_idx + tid;
+
+  while (idx < stop_idx) {
+    size_t strided_i = get_strided_index(idx, num_dims, dims, strides);
+    shr[tid] += __half2float(src[strided_i]);
+    idx += blockDim.x;
+  }
+
+  for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+    __syncthreads();
+    if (tid < s)
+      shr[tid] += shr[tid + s];
+  }
+
+  if (tid == 0)
+    dst[dst_id] = __float2half(shr[0]);
+}
+#endif
+
 // Specialized vectorized fast_sum for bf16: 8 elements per float4 load
 #if __CUDA_ARCH__ >= 800
 __device__ void
@@ -271,25 +307,36 @@ __device__ void rmsnorm(const T * x, T * dst, const T * alpha, const int ncols, 
 
     for (int col = tid; col < ncols; col += block_size) {
         const float xi = static_cast<float>(x[row*ncols + col]);
-        tmp += xi * xi;
+        tmp = fmaf(xi, xi, tmp);
     }
 
     // sum up partial sums
     tmp = warp_reduce_sum(tmp);
     if (block_size > WARP_SIZE) {
+        // Only the live warps write. Zero the rest so a block size other than
+        // 1024 cannot fold uninitialized shared memory into the variance.
         __shared__ float s_sum[32];
         int warp_id = threadIdx.x / WARP_SIZE;
         int lane_id = threadIdx.x % WARP_SIZE;
+        const int nwarps = block_size / WARP_SIZE;
+        if (tid < 32) {
+            s_sum[tid] = 0.0f;
+        }
+        __syncthreads();
         if (lane_id == 0) {
             s_sum[warp_id] = tmp;
         }
         __syncthreads();
-        tmp = s_sum[lane_id];
+        tmp = (lane_id < nwarps) ? s_sum[lane_id] : 0.0f;
         tmp = warp_reduce_sum(tmp);
+        if (warp_id == 0 && lane_id == 0) {
+            s_sum[0] = tmp;
+        }
+        __syncthreads();
+        tmp = s_sum[0];
     }
 
-    const float mean = tmp / ncols;
-    const float scale = rsqrtf(mean + eps);
+    const float scale = rsqrtf(tmp / static_cast<float>(ncols) + eps);
 
     if (alpha == nullptr) {
       for (int col = tid; col < ncols; col += block_size) {
@@ -907,7 +954,36 @@ RMSNORM_OP(__half, rmsnorm_f16)
 LAYERNORM_OP(__half, layernorm_f16)
 ROPE_OP(__half, rope_f16, rope_i_f16, rope_thd_f16)
 SUM_OP(__half, sum_f16)
-FAST_OP(__half, fast_min_f16, fast_max_f16, fast_argmin_f16, fast_argmax_f16, fast_sum_f16)
+extern "C" __global__ void fast_min_f16(
+    const size_t src_numel, const size_t el_to_sum_per_block,
+    const size_t num_dims, const size_t *info, const __half *src,
+    __half *dst) {
+  fast_min(src_numel, el_to_sum_per_block, num_dims, info, src, dst);
+}
+extern "C" __global__ void fast_max_f16(
+    const size_t src_numel, const size_t el_to_sum_per_block,
+    const size_t num_dims, const size_t *info, const __half *src,
+    __half *dst) {
+  fast_max(src_numel, el_to_sum_per_block, num_dims, info, src, dst);
+}
+extern "C" __global__ void fast_argmin_f16(
+    const size_t src_numel, const size_t el_to_sum_per_block,
+    const size_t num_dims, const size_t *info, const __half *src,
+    uint32_t *dst) {
+  fast_argmin(src_numel, el_to_sum_per_block, num_dims, info, src, dst);
+}
+extern "C" __global__ void fast_argmax_f16(
+    const size_t src_numel, const size_t el_to_sum_per_block,
+    const size_t num_dims, const size_t *info, const __half *src,
+    uint32_t *dst) {
+  fast_argmax(src_numel, el_to_sum_per_block, num_dims, info, src, dst);
+}
+extern "C" __global__ void fast_sum_f16(
+    const size_t src_numel, const size_t el_to_sum_per_block,
+    const size_t num_dims, const size_t *info, const __half *src,
+    __half *dst) {
+  fast_sum_f16_acc(src_numel, el_to_sum_per_block, num_dims, info, src, dst);
+}
 #endif
 
 SUM_OP(float, sum_f32)

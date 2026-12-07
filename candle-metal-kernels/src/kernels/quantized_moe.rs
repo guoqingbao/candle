@@ -84,6 +84,22 @@ fn format_kernels(dtype: GgmlDType) -> Result<FormatKernels, MetalKernelError> {
                 "indexed MoE does not support {dtype:?} weights"
             )))
         }
+        // The IQ formats have vector (kernel_mul_mv_id_*) kernels but no
+        // routed-matrix (kernel_mul_mm_routed_*) kernels, so the indexed-MoE
+        // matrix path cannot be wired up; report them as unsupported.
+        GgmlDType::IQ2_XXS
+        | GgmlDType::IQ2_XS
+        | GgmlDType::IQ3_XXS
+        | GgmlDType::IQ1_S
+        | GgmlDType::IQ4_NL
+        | GgmlDType::IQ3_S
+        | GgmlDType::IQ2_S
+        | GgmlDType::IQ4_XS
+        | GgmlDType::IQ1_M => {
+            return Err(MetalKernelError::InvalidInput(format!(
+                "indexed MoE does not support {dtype:?} weights"
+            )))
+        }
     })
 }
 

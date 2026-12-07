@@ -19,6 +19,15 @@ pub enum GgmlDType {
     Q5K,
     Q6K,
     Q8K,
+    IQ2_XXS,
+    IQ2_XS,
+    IQ3_XXS,
+    IQ1_S,
+    IQ4_NL,
+    IQ3_S,
+    IQ2_S,
+    IQ4_XS,
+    IQ1_M,
     F16,
     F32,
     BF16,
@@ -112,6 +121,25 @@ pub fn call_quantized_matmul_mv_t(
             let align = 8;
             (nth0, nth1, align)
         }
+        GgmlDType::IQ2_XXS
+        | GgmlDType::IQ2_XS
+        | GgmlDType::IQ3_XXS
+        | GgmlDType::IQ4_XS => {
+            let nth0 = 2;
+            let nth1 = 32;
+            let align = 4;
+            (nth0, nth1, align)
+        }
+        GgmlDType::IQ1_S
+        | GgmlDType::IQ4_NL
+        | GgmlDType::IQ3_S
+        | GgmlDType::IQ2_S
+        | GgmlDType::IQ1_M => {
+            let nth0 = 2;
+            let nth1 = 32;
+            let align = 4;
+            (nth0, nth1, align)
+        }
     };
     let thread_groups_count = MTLSize {
         width: divide(ne01 as usize, align),
@@ -139,6 +167,15 @@ pub fn call_quantized_matmul_mv_t(
         GgmlDType::F16 => "kernel_mul_mv_f16_f32",
         GgmlDType::BF16 => "kernel_mul_mv_bf16_f32",
         GgmlDType::F32 => "kernel_mul_mv_f32_f32",
+        GgmlDType::IQ2_XXS => "kernel_mul_mv_iq2_xxs_f32",
+        GgmlDType::IQ2_XS => "kernel_mul_mv_iq2_xs_f32",
+        GgmlDType::IQ3_XXS => "kernel_mul_mv_iq3_xxs_f32",
+        GgmlDType::IQ1_S => "kernel_mul_mv_iq1_s_f32",
+        GgmlDType::IQ4_NL => "kernel_mul_mv_iq4_nl_f32",
+        GgmlDType::IQ3_S => "kernel_mul_mv_iq3_s_f32",
+        GgmlDType::IQ2_S => "kernel_mul_mv_iq2_s_f32",
+        GgmlDType::IQ4_XS => "kernel_mul_mv_iq4_xs_f32",
+        GgmlDType::IQ1_M => "kernel_mul_mv_iq1_m_f32",
     };
 
     let pipeline = kernels.load_pipeline(device, Source::Quantized, name)?;
@@ -243,6 +280,15 @@ pub fn call_quantized_matmul_mm_t(
         GgmlDType::F16 => "kernel_mul_mm_f16_f32",
         GgmlDType::BF16 => "kernel_mul_mm_bf16_f32",
         GgmlDType::F32 => "kernel_mul_mm_f32_f32",
+        GgmlDType::IQ2_XXS => "kernel_mul_mm_iq2_xxs_f32",
+        GgmlDType::IQ2_XS => "kernel_mul_mm_iq2_xs_f32",
+        GgmlDType::IQ3_XXS => "kernel_mul_mm_iq3_xxs_f32",
+        GgmlDType::IQ1_S => "kernel_mul_mm_iq1_s_f32",
+        GgmlDType::IQ4_NL => "kernel_mul_mm_iq4_nl_f32",
+        GgmlDType::IQ3_S => "kernel_mul_mm_iq3_s_f32",
+        GgmlDType::IQ2_S => "kernel_mul_mm_iq2_s_f32",
+        GgmlDType::IQ4_XS => "kernel_mul_mm_iq4_xs_f32",
+        GgmlDType::IQ1_M => "kernel_mul_mm_iq1_m_f32",
         GgmlDType::Q8_1 => Err(MetalKernelError::UnsupportedDTypeForOp("Q8_1", "qmatmul"))?,
         GgmlDType::Q8K => Err(MetalKernelError::UnsupportedDTypeForOp("Q8K", "qmatmul"))?,
     };
@@ -313,6 +359,15 @@ pub fn call_quantized_get_rows(
         GgmlDType::Q6K => "kernel_get_rows_q6_K",
         GgmlDType::Q8_1 => Err(MetalKernelError::UnsupportedDTypeForOp("Q8_1", "get_rows"))?,
         GgmlDType::Q8K => Err(MetalKernelError::UnsupportedDTypeForOp("Q8K", "get_rows"))?,
+        GgmlDType::IQ2_XXS => Err(MetalKernelError::UnsupportedDTypeForOp("IQ2_XXS", "get_rows"))?,
+        GgmlDType::IQ2_XS => Err(MetalKernelError::UnsupportedDTypeForOp("IQ2_XS", "get_rows"))?,
+        GgmlDType::IQ3_XXS => Err(MetalKernelError::UnsupportedDTypeForOp("IQ3_XXS", "get_rows"))?,
+        GgmlDType::IQ1_S => Err(MetalKernelError::UnsupportedDTypeForOp("IQ1_S", "get_rows"))?,
+        GgmlDType::IQ4_NL => Err(MetalKernelError::UnsupportedDTypeForOp("IQ4_NL", "get_rows"))?,
+        GgmlDType::IQ3_S => Err(MetalKernelError::UnsupportedDTypeForOp("IQ3_S", "get_rows"))?,
+        GgmlDType::IQ2_S => Err(MetalKernelError::UnsupportedDTypeForOp("IQ2_S", "get_rows"))?,
+        GgmlDType::IQ4_XS => Err(MetalKernelError::UnsupportedDTypeForOp("IQ4_XS", "get_rows"))?,
+        GgmlDType::IQ1_M => Err(MetalKernelError::UnsupportedDTypeForOp("IQ1_M", "get_rows"))?,
     };
 
     let pipeline = kernels.load_pipeline(device, Source::Quantized, name)?;

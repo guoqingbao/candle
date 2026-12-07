@@ -3757,7 +3757,6 @@ pub(crate) static IQ3XXS_GRID: [u32; 256] = [
     0x3e1c1c1c, 0x3e1c3404, 0x3e24140c, 0x3e24240c, 0x3e2c0404, 0x3e2c0414, 0x3e2c1424, 0x3e341c04,
 ];
 
-
 fn u16_slice_as_bytes(qs: &[u16]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(qs.as_ptr().cast(), qs.len() * 2) }
 }
@@ -3768,7 +3767,10 @@ fn iq_vec_dot_q8k<T: GgmlType<VecDotType = BlockQ8K>>(n: usize, xs: &[T], ys: &[
         "vec_dot: n={n} not divisible by {QK_K}"
     );
     let nb = n / QK_K;
-    debug_assert!(xs.len() >= nb && ys.len() >= nb, "vec_dot: block count mismatch");
+    debug_assert!(
+        xs.len() >= nb && ys.len() >= nb,
+        "vec_dot: block count mismatch"
+    );
     let mut sumf = 0f32;
     let mut tmp = [0f32; QK_K];
     for i in 0..nb {
@@ -4043,7 +4045,27 @@ macro_rules! verify_block_sizes {
 }
 
 verify_block_sizes!(
-    BlockQ4_0, BlockQ4_1, BlockQ5_0, BlockQ5_1, BlockQ8_0, BlockQ8_1, BlockQ2K, BlockQ3K, BlockQ4K,
-    BlockQ5K, BlockQ6K, BlockQ8K, f32, f16, bf16,
-    BlockIQ2XXS, BlockIQ2XS, BlockIQ3XXS, BlockIQ4XS, BlockIQ1S, BlockIQ3S, BlockIQ2S, BlockIQ1M
+    BlockQ4_0,
+    BlockQ4_1,
+    BlockQ5_0,
+    BlockQ5_1,
+    BlockQ8_0,
+    BlockQ8_1,
+    BlockQ2K,
+    BlockQ3K,
+    BlockQ4K,
+    BlockQ5K,
+    BlockQ6K,
+    BlockQ8K,
+    f32,
+    f16,
+    bf16,
+    BlockIQ2XXS,
+    BlockIQ2XS,
+    BlockIQ3XXS,
+    BlockIQ4XS,
+    BlockIQ1S,
+    BlockIQ3S,
+    BlockIQ2S,
+    BlockIQ1M
 );

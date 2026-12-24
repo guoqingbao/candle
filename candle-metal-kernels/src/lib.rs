@@ -1557,12 +1557,14 @@ pub enum SdpaDType {
     F32,
 }
 
-/// SDPA full is supported when:
-/// - q head dim == 64, 128
-/// - no mask
-/// - q heads == kv heads
-/// - final type != bf16 (TODO maybe just template this kernel too?)
-/// - q,k,v are contiguous
+/// One contiguous block table for token-major, 32-token paged K/V.
+pub struct SdpaPages<'a> {
+    pub table: &'a Buffer,
+    pub byte_offset: usize,
+    pub context_len: usize,
+    pub page_count: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn call_sdpa_full(
     device: &Device,
@@ -1581,6 +1583,47 @@ pub fn call_sdpa_full(
     itype: SdpaDType,
     causal: bool,
     kv_group: usize,
+) -> Result<(), MetalKernelError> {
+    call_sdpa_full_with_pages(
+        device,
+        ep,
+        kernels,
+        q_offset,
+        q_shape,
+        q_buffer,
+        k_offset,
+        k_buffer,
+        v_offset,
+        v_buffer,
+        output,
+        alpha,
+        softcapping,
+        itype,
+        causal,
+        kv_group,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn call_sdpa_full_with_pages(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    q_offset: usize,
+    q_shape: &[usize],
+    q_buffer: &Buffer,
+    k_offset: usize,
+    k_buffer: &Buffer,
+    v_offset: usize,
+    v_buffer: &Buffer,
+    output: &Buffer,
+    alpha: f32,
+    softcapping: f32,
+    itype: SdpaDType,
+    causal: bool,
+    kv_group: usize,
+    pages: Option<SdpaPages<'_>>,
 ) -> Result<(), MetalKernelError> {
     #[derive(Debug)]
     #[repr(C)]
@@ -1613,6 +1656,7 @@ pub fn call_sdpa_full(
         softcapping: f32,
         causal: i32,
         kv_group: i32,
+        page_count: u32,
     }
 
     let bk = q_shape.last().unwrap();
@@ -1659,25 +1703,30 @@ pub fn call_sdpa_full(
     let qseq = q_shape[q_shape.len() - 2];
 
     let m = q_shape[q_shape.len() - 2];
-    let n = m;
+    let n = pages.as_ref().map_or(m, |p| p.context_len);
     let k = q_shape[q_shape.len() - 1];
     let bs_out = q_shape[0] * q_shape[1];
 
     let batch_shape = [q_shape[0] * q_shape[1]];
     let dk = q_shape[q_shape.len() - 1];
-    let ldq = dk;
-    let ldk = dk;
-    let ldv = dk;
+    // Paged attention takes token-major Q/O and physical KV pages. In
+    // both cases the logical q_shape is [batch, heads, query_len, dim].
+    let (ldq, ldk, head_stride) = if pages.is_some() {
+        (dk * q_shape[1], dk * (q_shape[1] / kv_group), dk)
+    } else {
+        (dk, dk, dk * qseq)
+    };
+    let ldv = ldk;
     let lds = BN;
-    let ldo = dk;
+    let ldo = ldq;
 
     let tn = 1;
     let tm = m.div_ceil(BM);
 
-    let b_stride_q = dk * qseq;
-    let b_stride_k = dk * qseq;
-    let b_stride_v = dk * qseq;
-    let b_stride_o = dk * qseq;
+    let b_stride_q = head_stride;
+    let b_stride_k = head_stride;
+    let b_stride_v = head_stride;
+    let b_stride_o = head_stride;
     let swizzle_log = 0;
     let gemm_n_iterations_aligned = n.div_ceil(BN);
     let gemm_k_iterations_aligned = k.div_ceil(*bk);
@@ -1714,6 +1763,7 @@ pub fn call_sdpa_full(
         softcapping,
         causal: i32::from(causal),
         kv_group: kv_group as i32,
+        page_count: pages.as_ref().map_or(0, |p| p.page_count as u32),
     };
     let batch_strides = [b_stride_q, b_stride_k, b_stride_v, b_stride_o];
 
@@ -1727,6 +1777,9 @@ pub fn call_sdpa_full(
         }
     }
 
+    // Bind a valid, unused buffer for the dense specialization.
+    let table = pages.map_or((q_buffer, q_offset), |p| (p.table, p.byte_offset));
+    encoder.use_resource(table.0, metal::MTLResourceUsage::Read);
     set_params!(
         encoder,
         (
@@ -1735,6 +1788,7 @@ pub fn call_sdpa_full(
             (v_buffer, v_offset),
             output,
             params,
+            table,
             &batch_shape[..],
             &batch_strides[..]
         )
@@ -2504,17 +2558,26 @@ pub fn call_quantized_matmul_mm_t(
     let r2 = (ne12 / ne02) as u32;
     let r3 = (ne13 / ne03) as u32;
 
+    let small = match (ne11, dtype) {
+        (2..=8, GgmlDType::Q4_0) => Some("kernel_mul_mm8_q4_0_f32"),
+        (2..=8, GgmlDType::Q8_0) => Some("kernel_mul_mm8_q8_0_f32"),
+        (2..=8, GgmlDType::Q3K) => Some("kernel_mul_mm8_q3_K_f32"),
+        (2..=8, GgmlDType::Q4K) => Some("kernel_mul_mm8_q4_K_f32"),
+        (2..=8, GgmlDType::Q5K) => Some("kernel_mul_mm8_q5_K_f32"),
+        (2..=8, GgmlDType::Q6K) => Some("kernel_mul_mm8_q6_K_f32"),
+        _ => None,
+    };
     let thread_groups_count = MTLSize {
         width: divide(ne11 as usize, 32),
-        height: divide(ne01 as usize, 64),
+        height: divide(ne01 as usize, if small.is_some() { 16 } else { 64 }),
         depth: (ne12 * ne13) as u64,
     };
     let threads_per_threadgroup = MTLSize {
-        width: 128,
+        width: if small.is_some() { 32 } else { 128 },
         height: 1,
         depth: 1,
     };
-    let name = match dtype {
+    let name = small.unwrap_or(match dtype {
         GgmlDType::Q4_0 => "kernel_mul_mm_q4_0_f32",
         GgmlDType::Q4_1 => "kernel_mul_mm_q4_1_f32",
         GgmlDType::Q5_0 => "kernel_mul_mm_q5_0_f32",
@@ -2539,7 +2602,7 @@ pub fn call_quantized_matmul_mm_t(
         GgmlDType::IQ2_S => "kernel_mul_mm_iq2_s_f32",
         GgmlDType::IQ4_XS => "kernel_mul_mm_iq4_xs_f32",
         GgmlDType::IQ1_M => "kernel_mul_mm_iq1_m_f32",
-    };
+    });
 
     let pipeline = kernels.load_pipeline(device, Source::Quantized, name)?;
     let encoder = ep.encoder();
@@ -2572,7 +2635,7 @@ pub fn call_quantized_matmul_mm_t(
     encoder.use_resource(src1, metal::MTLResourceUsage::Read);
     encoder.use_resource(dst, metal::MTLResourceUsage::Write);
 
-    encoder.set_threadgroup_memory_length(0, 8192);
+    encoder.set_threadgroup_memory_length(0, if small.is_some() { 1536 } else { 8192 });
 
     encoder.dispatch_thread_groups(thread_groups_count, threads_per_threadgroup);
     Ok(())

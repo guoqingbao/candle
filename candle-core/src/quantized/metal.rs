@@ -268,15 +268,28 @@ impl QMetalStorage {
         let device = storage.device().clone();
         let dst = device.new_buffer(dst_shape.elem_count(), DType::F32, "qmatmul")?;
         let command_buffer = device.command_encoder()?;
-        // In some cases it would be better to use the mm variant, though it has its drawbacks
-        // around memory alignemnt.
-        for batch_id in 0..m {
+        // GGML quantized vector kernels already index the input and output
+        // by group.y. Float kernels instead expect explicit byte strides.
+        let rows = match self.dtype {
+            GgmlDType::Q4_0
+            | GgmlDType::Q4_1
+            | GgmlDType::Q5_0
+            | GgmlDType::Q5_1
+            | GgmlDType::Q8_0
+            | GgmlDType::Q2K
+            | GgmlDType::Q3K
+            | GgmlDType::Q4K
+            | GgmlDType::Q5K
+            | GgmlDType::Q6K => m.max(1),
+            _ => 1,
+        };
+        for batch_id in (0..m).step_by(rows) {
             candle_metal_kernels::call_quantized_matmul_mv_t(
                 device.device(),
                 &command_buffer,
                 device.kernels(),
                 self.dtype.into(),
-                (1, 1, n, k),
+                (1, rows, n, k),
                 storage.buffer(),
                 (layout.start_offset() + batch_id * k) * storage.dtype().size_in_bytes(),
                 &self.buffer,
@@ -337,41 +350,31 @@ impl QMetalStorage {
         if self_shape.rank() > 4 {
             crate::bail!("weight rank ({}) must be <= 4", self_shape.rank())
         }
-        let src0_l = crate::Layout::contiguous(
-            [vec![1; 4 - self_shape.rank()], self_shape.dims().to_vec()].concat(),
-        );
-        let src0_stride = src0_l
-            .stride()
-            .iter()
-            .map(|x| {
-                (*x as f32 * (self.dtype.type_size() as f32 / self.dtype.block_size() as f32))
-                    as usize
-            })
-            .collect::<Vec<_>>();
-
         if src_shape.rank() > 4 {
-            crate::bail!("weight rank ({}) must be <= 4", src_shape.rank())
+            crate::bail!("input rank ({}) must be <= 4", src_shape.rank())
         }
-        let src1_l = crate::Layout::contiguous(
-            [vec![1; 4 - src_shape.rank()], src_shape.dims().to_vec()].concat(),
-        );
+        // The kernel expects four dimensions, including broadcast axes, and
+        // strides in bytes. Only the three outer weight strides are used.
+        let mut w = [1usize; 4];
+        let mut x = [1usize; 4];
+        w[4 - self_shape.rank()..].copy_from_slice(self_shape.dims());
+        x[4 - src_shape.rank()..].copy_from_slice(src_shape.dims());
+        let row = k / self.dtype.block_size() * self.dtype.type_size();
+        let ws = [w[1] * n * row, n * row, row, 0];
+        let xs = [x[1] * x[2] * k * 4, x[2] * k * 4, k * 4, 4];
 
         candle_metal_kernels::call_quantized_matmul_mm_t(
             device.device(),
             &command_buffer,
             device.kernels(),
             self.dtype.into(),
-            src0_l.dims(),
-            &src0_stride,
+            &w,
+            &ws,
             &self.buffer,
-            src1_l.dims(),
-            &src1_l
-                .stride()
-                .iter()
-                .map(|x| x * DType::F32.size_in_bytes())
-                .collect::<Vec<_>>(),
+            &x,
+            &xs,
             storage.buffer(),
-            src1_l.start_offset() * storage.dtype().size_in_bytes(),
+            layout.start_offset() * storage.dtype().size_in_bytes(),
             dst_shape.dims(),
             0,
             &dst,

@@ -1185,3 +1185,47 @@ fn quantized_matmul_q8k() -> Result<()> {
     ggml_matmul_error_test::<BlockQ8K>()?;
     Ok(())
 }
+
+#[test]
+#[cfg(feature = "metal")]
+fn metal_small_batch_matches_full_tile_and_independent_vectors() -> Result<()> {
+    use quantized::QTensor;
+    let device = Device::new_metal(0)?;
+    let (n, k) = (71, 512);
+    let data = |count| {
+        (0..count)
+            .map(|i| ((i * 337 + 17) % 2017) as f32 / 1024.0 - 1.0)
+            .collect::<Vec<_>>()
+    };
+    let weights = Tensor::from_vec(data(n * k), (n, k), &Device::Cpu)?;
+    let x = Tensor::from_vec(data(2 * 32 * k), (2, 32, k), &device)?;
+    for dtype in [
+        GgmlDType::Q4_0,
+        GgmlDType::Q8_0,
+        GgmlDType::Q3K,
+        GgmlDType::Q4K,
+        GgmlDType::Q5K,
+        GgmlDType::Q6K,
+    ] {
+        let w = QTensor::quantize_on_device(&weights, dtype, &device)?;
+        let full = x.apply_op1_no_bwd(&w)?;
+        // Narrowing the second batch keeps a nonzero buffer offset.
+        let input = x.get(1)?;
+        let expected = full.get(1)?;
+        for m in [2, 3, 4, 5, 6, 7, 8, 9, 16] {
+            let actual = input.narrow(0, 2, m)?.apply_op1_no_bwd(&w)?;
+            assert_eq!(
+                actual.to_vec2::<f32>()?,
+                expected.narrow(0, 2, m)?.to_vec2::<f32>()?,
+                "{dtype:?}, m={m}"
+            );
+        }
+        // Vector kernels use a different reduction order from the matrix path.
+        let batch = input.narrow(0, 2, 7)?.unsqueeze(1)?.apply_op1_no_bwd(&w)?;
+        for row in 0..7 {
+            let one = input.narrow(0, row + 2, 1)?.apply_op1_no_bwd(&w)?;
+            assert_eq!(batch.get(row)?.to_vec2::<f32>()?, one.to_vec2::<f32>()?);
+        }
+    }
+    Ok(())
+}

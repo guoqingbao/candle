@@ -143,8 +143,6 @@ impl candle::CustomOp1 for Sigmoid {
         let shape = layout.shape();
         let el_count = shape.elem_count();
         let buffer = device.new_buffer(el_count, dtype, "sigmoid")?;
-        let command_buffer = device.command_buffer()?;
-        command_buffer.set_label("sigmoid");
         let src = candle_metal_kernels::BufferOffset {
             buffer: storage.buffer(),
             offset_in_bytes: layout.start_offset() * storage.dtype().size_in_bytes(),
@@ -165,7 +163,7 @@ impl candle::CustomOp1 for Sigmoid {
                 };
                 candle_metal_kernels::call_unary_contiguous_tiled(
                     device.metal_device(),
-                    &command_buffer,
+                    device.command_encoder()?.as_ref(),
                     device.kernels(),
                     kernel_name,
                     el_count,
@@ -186,7 +184,7 @@ impl candle::CustomOp1 for Sigmoid {
                 };
                 candle_metal_kernels::call_unary_contiguous(
                     device.metal_device(),
-                    &command_buffer,
+                    device.command_encoder()?.as_ref(),
                     device.kernels(),
                     kernel_name,
                     el_count,
@@ -208,7 +206,7 @@ impl candle::CustomOp1 for Sigmoid {
                 let dst = candle_metal_kernels::BufferOffset::zero_offset(&buffer);
                 candle_metal_kernels::call_unary_strided(
                     device.metal_device(),
-                    &command_buffer,
+                    device.command_encoder()?.as_ref(),
                     device.kernels(),
                     kernel_name,
                     layout.dims(),
@@ -395,7 +393,6 @@ impl candle::CustomOp1 for SoftmaxLastDim {
     ) -> Result<(candle::MetalStorage, Shape)> {
         use candle::backend::BackendStorage;
         let device = storage.device();
-        let command_buffer = device.command_buffer()?;
         let kernels = device.kernels();
         let name = match storage.dtype() {
             DType::F32 => "softmax_f32",
@@ -414,7 +411,7 @@ impl candle::CustomOp1 for SoftmaxLastDim {
         let output = device.new_buffer(elem_count, storage.dtype(), "softmax")?;
         candle_metal_kernels::call_last_softmax(
             device.metal_device(),
-            &command_buffer,
+            device.command_encoder()?.as_ref(),
             kernels,
             name,
             elem_count,
@@ -590,7 +587,6 @@ impl candle::CustomOp2 for RmsNorm {
     ) -> Result<(candle::MetalStorage, Shape)> {
         use candle::backend::BackendStorage;
         let device = s1.device();
-        let command_buffer = device.command_buffer()?;
         let kernels = device.kernels();
         let name = match (s1.dtype(), s2.dtype()) {
             (DType::F32, DType::F32) => "rmsnorm_f32",
@@ -608,7 +604,7 @@ impl candle::CustomOp2 for RmsNorm {
         let output = device.new_buffer(elem_count, s1.dtype(), "rmsnorm")?;
         candle_metal_kernels::call_rms_norm(
             device.metal_device(),
-            &command_buffer,
+            device.command_encoder()?.as_ref(),
             kernels,
             name,
             elem_count,
@@ -834,7 +830,6 @@ impl candle::CustomOp3 for LayerNorm {
     ) -> Result<(candle::MetalStorage, Shape)> {
         use candle::backend::BackendStorage;
         let device = s1.device();
-        let command_buffer = device.command_buffer()?;
         let kernels = device.kernels();
         let name = match (s1.dtype(), s2.dtype(), s3.dtype()) {
             (DType::F32, DType::F32, DType::F32) => "layernorm_f32",
@@ -854,7 +849,7 @@ impl candle::CustomOp3 for LayerNorm {
         let output = device.new_buffer(elem_count, s1.dtype(), "layernorm")?;
         candle_metal_kernels::call_layer_norm(
             device.metal_device(),
-            &command_buffer,
+            device.command_encoder()?.as_ref(),
             kernels,
             name,
             elem_count,
@@ -1224,6 +1219,92 @@ pub fn sdpa(q: &Tensor, k: &Tensor, v: &Tensor, scale: f32, softcapping: f32) ->
             causal: false,
         },
     )
+}
+
+/// Inference-only causal attention for one chunk of a sequence on Metal.
+/// Q and the result have shape [rows, query_heads, dim]. K and V have shape
+/// [pages, 32, kv_heads, dim]. The contiguous U32 table lists valid physical
+/// pages in time order. The context includes the newly written chunk.
+#[cfg(feature = "metal")]
+pub fn sdpa_paged_causal(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    table: &Tensor,
+    context: usize,
+    scale: f32,
+) -> Result<Tensor> {
+    use candle_metal_kernels::{call_sdpa_full_with_pages, SdpaDType, SdpaPages};
+    let (rows, heads, dim) = q.dims3()?;
+    let (pages, block, kv_heads, kd) = k.dims4()?;
+    if rows == 0
+        || context < rows
+        || context > i32::MAX as usize - 32
+        || heads == 0
+        || kv_heads == 0
+        || heads % kv_heads != 0
+        || block != 32
+        || !matches!(dim, 128 | 256)
+        || kd != dim
+        || k.dims() != v.dims()
+        || pages == 0
+        || pages > u32::MAX as usize
+        || q.elem_count() > i32::MAX as usize
+        || table.dtype() != DType::U32
+        || table.elem_count() < context.div_ceil(block)
+        || [q, k, v].iter().any(|t| t.dtype() != DType::F16)
+    {
+        candle::bail!("invalid paged Metal SDPA dimensions or dtype")
+    }
+    let candle::Device::Metal(device) = q.device() else {
+        candle::bail!("Metal query required")
+    };
+    let buffer = |t: &Tensor| -> Result<_> {
+        let (s, l) = t.storage_and_layout();
+        if !t.is_contiguous() || !q.device().same_device(t.device()) {
+            candle::bail!("paged SDPA inputs must be contiguous on one Metal device")
+        }
+        match &*s {
+            candle::Storage::Metal(m) => {
+                Ok((m.clone(), l.start_offset() * t.dtype().size_in_bytes()))
+            }
+            _ => candle::bail!("expected Metal storage"),
+        }
+    };
+    let (qs, qo) = buffer(q)?;
+    let (ks, ko) = buffer(k)?;
+    let (vs, vo) = buffer(v)?;
+    let (ts, to) = buffer(table)?;
+    let output = device.new_buffer(q.elem_count(), q.dtype(), "paged_sdpa")?;
+    let cmd = device.command_buffer()?;
+    cmd.set_label("paged_causal_attention");
+    call_sdpa_full_with_pages(
+        device.device(),
+        &cmd,
+        device.kernels(),
+        qo,
+        &[1, heads, rows, dim],
+        qs.buffer(),
+        ko,
+        ks.buffer(),
+        vo,
+        vs.buffer(),
+        &output,
+        scale,
+        1.,
+        SdpaDType::F16,
+        true,
+        heads / kv_heads,
+        Some(SdpaPages {
+            table: ts.buffer(),
+            byte_offset: to,
+            context_len: context,
+            page_count: pages,
+        }),
+    )
+    .map_err(candle::Error::wrap)?;
+    let out = candle::MetalStorage::new(output, device.clone(), q.elem_count(), q.dtype());
+    Tensor::from_storage(candle::Storage::Metal(out), q.shape().clone())
 }
 
 /// Causal fused Metal attention for a fresh single-sequence prefill.

@@ -36,6 +36,7 @@ struct MLXFastAttentionParams {
   const float softcapping;
   const int causal;
   const int kv_group;
+  const uint page_count; // Zero for dense [batch, heads, tokens, dim].
 };
 
 struct MLXScaledDotProductAttentionParams {
@@ -1048,6 +1049,45 @@ struct FastAttentionKernel {
 
         short offset = simd_lane_id * (BN + tgp_padding);
 
+        // With an unaligned prefix, some rows of a query tile can have
+        // no visible keys in its last KV tile. Avoid exp(-inf - -inf)
+        // and carry the already normalized output through unchanged.
+        if (causal && key_start > query_start + int(simd_lane_id)) {
+          for (int j = 0; j < BN; ++j) Ss[offset + j] = T(0);
+          o_rescale[simd_lane_id] = 1.f;
+          output_scales[simd_lane_id] = 1.f;
+          return;
+        }
+
+        // Entire history tiles are unmasked. Load each score once, keeping
+        // the same row order and FP32 correction as the diagonal path.
+        if (causal && local_blocks.x == BN && softcapping == 1.f &&
+            key_start + BN <= query_start + 1) {
+          float scores[BN];
+          float peak = -INFINITY;
+          STEEL_PRAGMA_UNROLL
+          for (int j = 0; j < BN; ++j) {
+            scores[j] = alpha * float(Ss[offset + j]);
+            peak = max(peak, scores[j]);
+          }
+          const float next = max(peak, m_i_old);
+          const float weight = exp(peak - next);
+          float sum = 0.f;
+          STEEL_PRAGMA_UNROLL
+          for (int j = 0; j < BN; ++j) {
+            const float p = exp(scores[j] - peak);
+            sum += p;
+            Ss[offset + j] = T(p * weight);
+          }
+          const float old = l_i_old * exp(m_i_old - next);
+          const float total = old + weight * sum;
+          maxes[simd_lane_id] = next;
+          sums[simd_lane_id] = total;
+          o_rescale[simd_lane_id] = old;
+          output_scales[simd_lane_id] = 1.f / total;
+          return;
+        }
+
         float m_ij = -INFINITY;
 
         for (short j = 0; j < local_blocks.x; j++) {
@@ -1099,6 +1139,7 @@ struct FastAttentionKernel {
       const device T* V [[buffer(2)]],
       device U* O [[buffer(3)]],
       const constant MLXFastAttentionParams* params [[buffer(4)]],
+      const device uint* pages,
       threadgroup T* Qs [[threadgroup(0)]],
       threadgroup T* Ks [[threadgroup(1)]],
       threadgroup T* Ss [[threadgroup(2)]],
@@ -1142,9 +1183,29 @@ struct FastAttentionKernel {
     thread loader_k_t loader_k(K, params->ldk, Ks, simd_group_id, simd_lane_id);
     thread loader_v_t loader_v(V, params->ldv, Vs, simd_group_id, simd_lane_id);
 
-    for (short n_block = 0; n_block < params->gemm_n_iterations_aligned &&
-                            (!params->causal || n_block * BN < c_row + BM);
+    // The query tile is a suffix of the logical KV sequence. Mask keys
+    // using absolute positions, but keep output addresses chunk-relative.
+    const int first_query = c_row + (params->N - params->M);
+    for (int n_block = 0; n_block < params->gemm_n_iterations_aligned &&
+                          (!params->causal || n_block * BN < first_query + BM);
          n_block++) {
+      if (params->page_count) {
+        // Each 16-token tile is wholly within one 32-token cache page.
+        // Reset the source pointers without staging or expanding GQA heads.
+        static_assert(32 % BN == 0, "tile must divide a KV page");
+        const uint pos = n_block * BN;
+        const uint page = pages[pos / 32];
+        if (page >= params->page_count) {
+          // Do not read past the cache or return uninitialized output.
+          for (int row = simd_group_id; row < tgp_bm; row += WM * WN)
+            for (int d = simd_lane_id; d < BK; d += 32)
+              O[row * params->ldo + d] = U(NAN);
+          return;
+        }
+        const size_t token = size_t(page) * 32 + pos % 32;
+        loader_k.src = K + (token + loader_k.bi) * params->ldk + loader_k.bj;
+        loader_v.src = V + (token + loader_v.bi) * params->ldv + loader_v.bj;
+      }
       short c_col = BN;
 
       // Prepare threadgroup loading operations
@@ -1210,7 +1271,7 @@ struct FastAttentionKernel {
           params->alpha,
           params->softcapping,
           params->causal != 0,
-          c_row,
+          first_query,
           n_block * BN);
 
       loader_v.load_safe(short2(BK, tgp_bn_qk));
@@ -1256,6 +1317,7 @@ template <
     const device T* V [[buffer(2)]],
     device T* O [[buffer(3)]],
     const constant MLXFastAttentionParams* params [[buffer(4)]],
+    const device uint* pages [[buffer(5)]],
     const constant int* batch_shape [[buffer(6)]],
     const constant size_t* batch_strides [[buffer(7)]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
@@ -1309,6 +1371,7 @@ template <
         V,
         O,
         params,
+        pages,
         Qs,
         Ks,
         Ss,
@@ -1327,6 +1390,7 @@ template <
         V,
         O,
         params,
+        pages,
         Qs,
         Ks,
         Ss,
@@ -1352,8 +1416,9 @@ template <
       const device itype* V [[buffer(2)]],                                  \
       device otype* O [[buffer(3)]],                                        \
       const constant MLXFastAttentionParams* params [[buffer(4)]],          \
-      const constant int* batch_shape [[buffer(5)]],                        \
-      const constant size_t* batch_strides [[buffer(6)]],                   \
+      const device uint* pages [[buffer(5)]],                              \
+      const constant int* batch_shape [[buffer(6)]],                        \
+      const constant size_t* batch_strides [[buffer(7)]],                   \
       uint simd_lane_id [[thread_index_in_simdgroup]],                      \
       uint simd_group_id [[simdgroup_index_in_threadgroup]],                \
       uint3 tid [[threadgroup_position_in_grid]],                           \

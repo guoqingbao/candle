@@ -115,7 +115,7 @@ impl QStorage {
         }
     }
 
-    fn data(&self) -> Result<Cow<[u8]>> {
+    fn data(&self) -> Result<Cow<'_, [u8]>> {
         match self {
             QStorage::Cpu(storage) => {
                 let data_ptr = storage.as_ptr();
@@ -661,6 +661,14 @@ impl QTensor {
             QStorage::Metal(_) | QStorage::Cpu(_) => {
                 crate::bail!("not implemented");
             }
+        }
+    }
+
+    #[cfg(feature = "metal")]
+    pub fn metal_buffer_arc(&self) -> Result<std::sync::Arc<::metal::Buffer>> {
+        match &self.storage {
+            QStorage::Metal(s) => Ok(s.buffer.clone()),
+            _ => crate::bail!("QTensor is not on a Metal device"),
         }
     }
 

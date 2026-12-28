@@ -1224,7 +1224,8 @@ pub fn sdpa(q: &Tensor, k: &Tensor, v: &Tensor, scale: f32, softcapping: f32) ->
 /// Inference-only causal attention for one chunk of a sequence on Metal.
 /// Q and the result have shape [rows, query_heads, dim]. K and V have shape
 /// [pages, 32, kv_heads, dim]. The contiguous U32 table lists valid physical
-/// pages in time order. The context includes the newly written chunk.
+/// pages in time order. Q8_0 pages use U8 with 34 bytes per 32 channels.
+/// The context includes the newly written chunk.
 #[cfg(feature = "metal")]
 pub fn sdpa_paged_causal(
     q: &Tensor,
@@ -1237,6 +1238,7 @@ pub fn sdpa_paged_causal(
     use candle_metal_kernels::{call_sdpa_full_with_pages, SdpaDType, SdpaPages};
     let (rows, heads, dim) = q.dims3()?;
     let (pages, block, kv_heads, kd) = k.dims4()?;
+    let q8_0 = k.dtype() == DType::U8;
     if rows == 0
         || context < rows
         || context > i32::MAX as usize - 32
@@ -1245,14 +1247,16 @@ pub fn sdpa_paged_causal(
         || heads % kv_heads != 0
         || block != 32
         || !matches!(dim, 128 | 256)
-        || kd != dim
+        || kd != if q8_0 { dim / 32 * 34 } else { dim }
         || k.dims() != v.dims()
         || pages == 0
         || pages > u32::MAX as usize
         || q.elem_count() > i32::MAX as usize
         || table.dtype() != DType::U32
         || table.elem_count() < context.div_ceil(block)
-        || [q, k, v].iter().any(|t| t.dtype() != DType::F16)
+        || (q.dtype() != DType::F16 && !(dim == 256 && q.dtype() == DType::BF16))
+        || (!q8_0 && k.dtype() != q.dtype())
+        || v.dtype() != k.dtype()
     {
         candle::bail!("invalid paged Metal SDPA dimensions or dtype")
     }
@@ -1275,6 +1279,9 @@ pub fn sdpa_paged_causal(
     let (ks, ko) = buffer(k)?;
     let (vs, vo) = buffer(v)?;
     let (ts, to) = buffer(table)?;
+    if q8_0 && (ko % 2 != 0 || vo % 2 != 0) {
+        candle::bail!("Q8_0 cache scales must be half-word aligned")
+    }
     let output = device.new_buffer(q.elem_count(), q.dtype(), "paged_sdpa")?;
     let cmd = device.command_buffer()?;
     cmd.set_label("paged_causal_attention");
@@ -1292,7 +1299,11 @@ pub fn sdpa_paged_causal(
         &output,
         scale,
         1.,
-        SdpaDType::F16,
+        if q.dtype() == DType::BF16 {
+            SdpaDType::BF16
+        } else {
+            SdpaDType::F16
+        },
         true,
         heads / kv_heads,
         Some(SdpaPages {
@@ -1300,6 +1311,7 @@ pub fn sdpa_paged_causal(
             byte_offset: to,
             context_len: context,
             page_count: pages,
+            q8_0,
         }),
     )
     .map_err(candle::Error::wrap)?;
@@ -1328,6 +1340,8 @@ pub fn sdpa_causal(
     )
 }
 
+// The CPU stub returns an unsupported-op error before reading the CUDA parameters.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[derive(Debug, Clone)]
 struct MXFP4Dequant {
     out_dtype: DType,

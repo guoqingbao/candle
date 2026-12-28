@@ -1563,6 +1563,7 @@ pub struct SdpaPages<'a> {
     pub byte_offset: usize,
     pub context_len: usize,
     pub page_count: usize,
+    pub q8_0: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1657,6 +1658,7 @@ pub fn call_sdpa_full_with_pages(
         causal: i32,
         kv_group: i32,
         page_count: u32,
+        q8_0: u32,
     }
 
     let bk = q_shape.last().unwrap();
@@ -1670,6 +1672,7 @@ pub fn call_sdpa_full_with_pages(
         (32, SdpaDType::F16) => "steel_gemm_attention_bm_16_bn_16_bk_32_itype_half",
         (32, SdpaDType::F32) => "steel_gemm_attention_bm_16_bn_16_bk_32_itype_float",
         (256, SdpaDType::F16) => "steel_gemm_attention_bm_16_bn_16_bk_256_itype_half",
+        (256, SdpaDType::BF16) => "steel_gemm_attention_bm_16_bn_16_bk_256_itype_bfloat16_t",
         (256, SdpaDType::F32) => "steel_gemm_attention_bm_16_bn_16_bk_256_itype_float",
         (64, SdpaDType::F16) => "steel_gemm_attention_bm_16_bn_16_bk_64_itype_half",
         (96, SdpaDType::F16) => "steel_gemm_attention_bm_16_bn_16_bk_96_itype_half",
@@ -1711,8 +1714,11 @@ pub fn call_sdpa_full_with_pages(
     let dk = q_shape[q_shape.len() - 1];
     // Paged attention takes token-major Q/O and physical KV pages. In
     // both cases the logical q_shape is [batch, heads, query_len, dim].
+    let q8_0 = pages.as_ref().is_some_and(|p| p.q8_0);
+    // A Q8_0 block occupies 17 half words per 32 channels.
+    let kv_width = if q8_0 { dk / 32 * 17 } else { dk };
     let (ldq, ldk, head_stride) = if pages.is_some() {
-        (dk * q_shape[1], dk * (q_shape[1] / kv_group), dk)
+        (dk * q_shape[1], kv_width * (q_shape[1] / kv_group), dk)
     } else {
         (dk, dk, dk * qseq)
     };
@@ -1724,8 +1730,8 @@ pub fn call_sdpa_full_with_pages(
     let tm = m.div_ceil(BM);
 
     let b_stride_q = head_stride;
-    let b_stride_k = head_stride;
-    let b_stride_v = head_stride;
+    let b_stride_k = if q8_0 { kv_width } else { head_stride };
+    let b_stride_v = b_stride_k;
     let b_stride_o = head_stride;
     let swizzle_log = 0;
     let gemm_n_iterations_aligned = n.div_ceil(BN);
@@ -1764,6 +1770,7 @@ pub fn call_sdpa_full_with_pages(
         causal: i32::from(causal),
         kv_group: kv_group as i32,
         page_count: pages.as_ref().map_or(0, |p| p.page_count as u32),
+        q8_0: u32::from(q8_0),
     };
     let batch_strides = [b_stride_q, b_stride_k, b_stride_v, b_stride_o];
 
@@ -2332,43 +2339,12 @@ pub enum GgmlDType {
     IQ1_M,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn call_quantized_matmul_mv_t(
-    device: &Device,
-    ep: impl EncoderProvider,
-    kernels: &Kernels,
+pub fn quantized_mv_geometry(
     dtype: GgmlDType,
-    (b, m, n, k): (usize, usize, usize, usize),
-    lhs: &Buffer,
-    lhs_offset: usize,
-    rhs: &Buffer,
-    dst_offset: usize,
-    dst: &Buffer,
-) -> Result<(), MetalKernelError> {
-    // Everything is in reverse
-    let ne00 = k as i64;
-    let ne01 = n as i64;
-    let ne02 = b as i64;
-    let ne03 = 1i64;
-
-    let nb00 = 0i64;
-    let nb01 = 0i64;
-    let nb02 = 0i64;
-
-    let ne10 = k as i64;
-    let ne11 = m as i64;
-    let ne12 = b as i64;
-    let ne13 = 1i64;
-
-    let nb10 = 0i64;
-    let nb11 = 0i64;
-    let nb12 = 0i64;
-
-    let ne0 = n as i64;
-    let ne1 = m as i64;
-    let r2: u32 = (ne12 / ne02) as u32;
-    let r3: u32 = (ne13 / ne03) as u32;
-
+    b: usize,
+    m: usize,
+    n: usize,
+) -> (&'static str, MTLSize, MTLSize) {
     let (nth0, nth1, align) = match dtype {
         GgmlDType::Q4_0 | GgmlDType::Q4_1 | GgmlDType::Q5_0 | GgmlDType::Q5_1 | GgmlDType::Q8_1 => {
             let nth0 = 8;
@@ -2442,9 +2418,9 @@ pub fn call_quantized_matmul_mv_t(
         }
     };
     let thread_groups_count = MTLSize {
-        width: divide(ne01 as usize, align),
-        height: ne11 as u64,
-        depth: (ne12 * ne13) as u64,
+        width: divide(n, align),
+        height: m as u64,
+        depth: b as u64,
     };
     let threads_per_threadgroup = MTLSize {
         width: nth0,
@@ -2478,6 +2454,48 @@ pub fn call_quantized_matmul_mv_t(
         GgmlDType::IQ1_M => "kernel_mul_mv_iq1_m_f32",
     };
 
+    (name, thread_groups_count, threads_per_threadgroup)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn call_quantized_matmul_mv_t(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    dtype: GgmlDType,
+    (b, m, n, k): (usize, usize, usize, usize),
+    lhs: &Buffer,
+    lhs_offset: usize,
+    rhs: &Buffer,
+    dst_offset: usize,
+    dst: &Buffer,
+) -> Result<(), MetalKernelError> {
+    // Everything is in reverse
+    let ne00 = k as i64;
+    let ne01 = n as i64;
+    let ne02 = b as i64;
+    let ne03 = 1i64;
+
+    let nb00 = 0i64;
+    let nb01 = 0i64;
+    let nb02 = 0i64;
+
+    let ne10 = k as i64;
+    let ne11 = m as i64;
+    let ne12 = b as i64;
+    let ne13 = 1i64;
+
+    let nb10 = 0i64;
+    let nb11 = 0i64;
+    let nb12 = 0i64;
+
+    let ne0 = n as i64;
+    let ne1 = m as i64;
+    let r2: u32 = (ne12 / ne02) as u32;
+    let r3: u32 = (ne13 / ne03) as u32;
+
+    let (name, thread_groups_count, threads_per_threadgroup) =
+        quantized_mv_geometry(dtype, b, m, n);
     let pipeline = kernels.load_pipeline(device, Source::Quantized, name)?;
     let encoder = ep.encoder();
     let encoder: &ComputeCommandEncoderRef = encoder.as_ref();

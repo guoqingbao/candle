@@ -7,7 +7,7 @@ use std::sync::Arc;
 pub struct QMetalStorage {
     dtype: GgmlDType,
     device: MetalDevice,
-    buffer: Arc<Buffer>,
+    pub(crate) buffer: Arc<Buffer>,
 }
 
 impl QMetalStorage {

@@ -245,16 +245,14 @@ impl MetalDevice {
         &self.device
     }
 
-    fn drop_unused_buffers(&self) -> Result<()> {
+    /// Release cached scratch allocations, retaining every live tensor and
+    /// graph resource. Useful at transitions between prefill and decoding.
+    pub fn drop_unused_buffers(&self) -> Result<()> {
         let mut buffers = self.buffers.write().map_err(MetalError::from)?;
-        for subbuffers in buffers.values_mut() {
-            let newbuffers = subbuffers
-                .iter()
-                .filter(|s| Arc::strong_count(*s) > 1)
-                .map(Arc::clone)
-                .collect();
-            *subbuffers = newbuffers;
-        }
+        buffers.retain(|_, subbuffers| {
+            subbuffers.retain(|s| Arc::strong_count(s) > 1);
+            !subbuffers.is_empty()
+        });
         Ok(())
     }
 

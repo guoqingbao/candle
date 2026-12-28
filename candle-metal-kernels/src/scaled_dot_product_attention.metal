@@ -37,6 +37,7 @@ struct MLXFastAttentionParams {
   const int causal;
   const int kv_group;
   const uint page_count; // Zero for dense [batch, heads, tokens, dim].
+  const uint q8_0;
 };
 
 struct MLXScaledDotProductAttentionParams {
@@ -487,6 +488,25 @@ struct BlockLoaderFA {
         bj(vec_size * (thread_idx % TCOLS)),
         dst(dst_ + bi * dst_ld + bj),
         src(src_ + bi * src_ld + bj) {}
+
+  // A 16x128/256 tile assigns 16/32 columns of one token to each
+  // thread. These reads never span two GGML Q8_0 blocks. Only expand
+  // the current tile into the same shared memory used for native KV.
+  const device uchar* packed_src = nullptr;
+
+  METAL_FUNC void load_q8(short valid_rows) const {
+    if (bi >= valid_rows) {
+      STEEL_PRAGMA_UNROLL
+      for (short j = 0; j < vec_size; ++j) dst[j] = T(0);
+      return;
+    }
+    const device uchar* block = packed_src + (bj / 32) * 34;
+    const float scale = float(*reinterpret_cast<const device half*>(block));
+    const device char* codes = reinterpret_cast<const device char*>(block + 2) + bj % 32;
+    STEEL_PRAGMA_UNROLL
+    for (short j = 0; j < vec_size; ++j)
+      dst[j] = T(float(codes[j]) * scale);
+  }
 
   /* Load from device memory into threadgroup memory - without bound checking */
   METAL_FUNC void load_unsafe() const {
@@ -990,7 +1010,9 @@ struct FastAttentionKernel {
     for (int k = 0; k < gemm_k_iterations; k++) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
-      if (N_aligned) {
+      if (loader_b.packed_src) {
+        loader_b.load_q8(tgp_bn);
+      } else if (N_aligned) {
         loader_b.load_unsafe();
       } else {
         loader_b.load_safe(tile_dims_B);
@@ -1203,8 +1225,16 @@ struct FastAttentionKernel {
           return;
         }
         const size_t token = size_t(page) * 32 + pos % 32;
-        loader_k.src = K + (token + loader_k.bi) * params->ldk + loader_k.bj;
-        loader_v.src = V + (token + loader_v.bi) * params->ldv + loader_v.bj;
+        if (params->q8_0) {
+          // KV strides are in 16-bit words for both native and Q8_0 pages.
+          loader_k.packed_src = reinterpret_cast<const device uchar*>(
+              K + (token + loader_k.bi) * params->ldk);
+          loader_v.packed_src = reinterpret_cast<const device uchar*>(
+              V + (token + loader_v.bi) * params->ldv);
+        } else {
+          loader_k.src = K + (token + loader_k.bi) * params->ldk + loader_k.bj;
+          loader_v.src = V + (token + loader_v.bi) * params->ldv + loader_v.bj;
+        }
       }
       short c_col = BN;
 
@@ -1274,7 +1304,10 @@ struct FastAttentionKernel {
           first_query,
           n_block * BN);
 
-      loader_v.load_safe(short2(BK, tgp_bn_qk));
+      if (loader_v.packed_src)
+        loader_v.load_q8(tgp_bn_qk);
+      else
+        loader_v.load_safe(short2(BK, tgp_bn_qk));
 
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1288,8 +1321,10 @@ struct FastAttentionKernel {
 
       mma_softmax_sv_op.rescale_output(final_output_scales);
 
-      loader_v.next();
-      loader_k.next(BN);
+      if (!params->page_count) {
+        loader_v.next();
+        loader_k.next(BN);
+      }
 
       mma_qk_op.clear_results();
     }
@@ -1469,6 +1504,9 @@ instantiate_fast_inference_self_attention_kernel(half, half, 16, 16, 64, 2, 2);
 instantiate_fast_inference_self_attention_kernel(half, half, 16, 16, 96, 2, 2);
 instantiate_fast_inference_self_attention_kernel(half, half, 16, 16, 128, 2, 2);
 instantiate_fast_inference_self_attention_kernel(half, half, 16, 16, 256, 2, 2);
+#if defined(__HAVE_BFLOAT__)
+instantiate_fast_inference_self_attention_kernel(bfloat16_t, bfloat16_t, 16, 16, 256, 2, 2);
+#endif
 
 // SDPA vector instantiations
 #define instantiate_sdpa_vector(type, head_dim)                              \

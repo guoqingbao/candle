@@ -11,6 +11,7 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex, PoisonError, RwLock, TryLockError};
 
 mod device;
+pub mod graph;
 pub use device::{DeviceId, MetalDevice};
 
 pub fn buffer_o<'a>(buffer: &'a Buffer, l: &Layout, dtype: DType) -> BufferOffset<'a> {
@@ -1703,6 +1704,10 @@ impl MetalStorage {
             count,
             dtype,
         }
+    }
+
+    pub fn buffer_arc(&self) -> Arc<Buffer> {
+        self.buffer.clone()
     }
 
     pub fn buffer(&self) -> &Buffer {

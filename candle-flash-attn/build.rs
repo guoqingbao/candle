@@ -109,14 +109,11 @@ fn main() -> Result<()> {
         .arg("--expt-extended-lambda")
         .arg("--verbose")
         .arg("-Xfatbin")
-        .arg("-compress-all")
-        .arg("-Xcompiler")
-        .arg("-fPIC");
+        .arg("-compress-all");
 
-    if let Ok(target) = std::env::var("TARGET") {
-        if target.contains("msvc") {
-            builder = builder.arg("-D_USE_MATH_DEFINES");
-        }
+    let msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+    if msvc {
+        builder = builder.arg("-Xcompiler=/bigobj");
     }
 
     if flash_decoding_enabled {
@@ -127,12 +124,19 @@ fn main() -> Result<()> {
         builder = builder.arg("-DFLASH_CONTEXT");
     }
 
-    builder.build_lib(build_dir.join("libflashattention.a"))?;
+    let archive = if msvc {
+        "flashattention.lib"
+    } else {
+        "libflashattention.a"
+    };
+    builder.build_lib(build_dir.join(archive))?;
 
     println!("cargo:rustc-link-search={}", build_dir.display());
-    println!("cargo:rustc-link-lib=flashattention");
+    println!("cargo:rustc-link-lib=static=flashattention");
     println!("cargo:rustc-link-lib=dylib=cudart");
-    println!("cargo:rustc-link-lib=dylib=stdc++");
+    if !msvc {
+        println!("cargo:rustc-link-lib=dylib=stdc++");
+    }
 
     Ok(())
 }

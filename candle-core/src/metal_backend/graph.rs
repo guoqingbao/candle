@@ -115,7 +115,8 @@ impl MetalGraph {
         out: &Arc<Buffer>,
     ) -> Result<()> {
         let (n, k) = w.shape().dims2()?;
-        let (name, groups, threads) = kernels::quantized_mv_geometry(w.dtype().into(), 1, 1, n);
+        let (name, groups, threads) =
+            kernels::quantized_mv_geometry(w.dtype().try_into()?, 1, 1, n);
         let lib = self
             .device
             .kernels()

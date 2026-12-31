@@ -141,16 +141,45 @@ pub fn qtensor_from_ggml(
     dims: Vec<usize>,
     device: &Device,
 ) -> Result<super::QTensor> {
-    let tensor_elems = dims.iter().product::<usize>();
+    let tensor_elems = dims
+        .iter()
+        .try_fold(1usize, |a, &b| a.checked_mul(b))
+        .ok_or_else(|| crate::Error::Msg("GGML tensor dimension overflow".into()))?;
     let block_size = ggml_dtype.block_size();
     if tensor_elems % block_size != 0 {
         crate::bail!(
             "the number of elements {tensor_elems} is not divisible by the block size {block_size}"
         )
     }
-    let size_in_bytes = tensor_elems / block_size * ggml_dtype.type_size();
+    let size_in_bytes = (tensor_elems / block_size)
+        .checked_mul(ggml_dtype.type_size())
+        .ok_or_else(|| crate::Error::Msg("GGML tensor byte size overflow".into()))?;
 
+    if raw_data.len() < size_in_bytes {
+        crate::bail!("truncated {ggml_dtype:?} tensor")
+    }
     match ggml_dtype {
+        GgmlDType::TQ1_0 => {
+            from_raw_data::<super::BlockTQ10>(raw_data, size_in_bytes, dims, device)
+        }
+        GgmlDType::TQ2_0 => {
+            from_raw_data::<super::BlockTQ20>(raw_data, size_in_bytes, dims, device)
+        }
+        GgmlDType::MXFP4 => {
+            from_raw_data::<super::BlockMXFP4>(raw_data, size_in_bytes, dims, device)
+        }
+        GgmlDType::NVFP4 => {
+            from_raw_data::<super::BlockNVFP4>(raw_data, size_in_bytes, dims, device)
+        }
+        GgmlDType::Q1_0 => from_raw_data::<super::BlockQ10>(raw_data, size_in_bytes, dims, device),
+        GgmlDType::Q2_0 => from_raw_data::<super::BlockQ20>(raw_data, size_in_bytes, dims, device),
+        GgmlDType::F8_E4M3 => {
+            from_raw_data::<super::BlockF8E4M3>(raw_data, size_in_bytes, dims, device)
+        }
+        GgmlDType::PTQ1_0 => {
+            from_raw_data::<super::BlockPTQ10>(raw_data, size_in_bytes, dims, device)
+        }
+
         GgmlDType::F32 => from_raw_data::<f32>(raw_data, size_in_bytes, dims, device),
         GgmlDType::F16 => from_raw_data::<half::f16>(raw_data, size_in_bytes, dims, device),
         GgmlDType::BF16 => from_raw_data::<half::bf16>(raw_data, size_in_bytes, dims, device),

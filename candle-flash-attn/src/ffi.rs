@@ -57,6 +57,10 @@ extern "C" {
         mm_prefix_ranges_ptr: *const i32,
         mm_prefix_range_batch_stride: u32,
         max_mm_prefix_ranges: c_int,
+
+        num_splits: c_int,
+        softmax_lseaccum_ptr: *const c_void,
+        oaccum_ptr: *const c_void,
         stream_ptr: *mut c_void,
     );
 

@@ -2,9 +2,9 @@ use crate::{
     backend::BackendStorage, CpuStorage, DType, Device, Result, Shape, Storage, Tensor, D,
 };
 use k_quants::*;
-use std::{borrow::Cow, sync::OnceLock};
+use std::borrow::Cow;
 
-#[cfg(target_feature = "avx2")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub mod avx;
 mod dummy_cuda;
 mod dummy_metal;
@@ -14,6 +14,9 @@ pub mod imatrix_file;
 pub mod k_quants;
 #[cfg(feature = "metal")]
 pub mod metal;
+pub mod repack;
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod repack_x86;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tokenizer;
 #[cfg(not(feature = "metal"))]
@@ -31,7 +34,10 @@ mod cuda {
     pub use super::dummy_cuda::*;
 }
 
-#[cfg(target_feature = "neon")]
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "arm", target_feature = "neon")
+))]
 pub mod neon;
 #[cfg(target_feature = "simd128")]
 pub mod simd128;
@@ -59,10 +65,8 @@ fn as_t_slice<T>(data: &[u8]) -> &[T] {
 pub struct QTensor {
     storage: QStorage,
     shape: Shape,
-    /// Lazily initialized storage for repacked quantized data. Currently raw bits, could be `QStorage` in the future.
-    /// Not always used.
     #[allow(dead_code)]
-    repacked_qs: OnceLock<Option<Vec<u8>>>,
+    repacked_qs: repack::PackedCache,
 }
 
 impl Device {
@@ -110,6 +114,15 @@ impl QStorage {
                 GgmlDType::Q5K => metal::load_quantized(d, as_t_slice::<BlockQ5K>(data)),
                 GgmlDType::Q6K => metal::load_quantized(d, as_t_slice::<BlockQ6K>(data)),
                 GgmlDType::Q8K => metal::load_quantized(d, as_t_slice::<BlockQ8K>(data)),
+                GgmlDType::IQ2_XXS => metal::load_quantized(d, as_t_slice::<BlockIQ2XXS>(data)),
+                GgmlDType::IQ2_XS => metal::load_quantized(d, as_t_slice::<BlockIQ2XS>(data)),
+                GgmlDType::IQ3_XXS => metal::load_quantized(d, as_t_slice::<BlockIQ3XXS>(data)),
+                GgmlDType::IQ1_S => metal::load_quantized(d, as_t_slice::<BlockIQ1S>(data)),
+                GgmlDType::IQ4_NL => metal::load_quantized(d, as_t_slice::<BlockIQ4NL>(data)),
+                GgmlDType::IQ3_S => metal::load_quantized(d, as_t_slice::<BlockIQ3S>(data)),
+                GgmlDType::IQ2_S => metal::load_quantized(d, as_t_slice::<BlockIQ2S>(data)),
+                GgmlDType::IQ4_XS => metal::load_quantized(d, as_t_slice::<BlockIQ4XS>(data)),
+                GgmlDType::IQ1_M => metal::load_quantized(d, as_t_slice::<BlockIQ1M>(data)),
                 GgmlDType::BF16 => metal::load_quantized(d, as_t_slice::<bf16>(data)),
             },
             Device::Cuda(d) => match dtype {
@@ -127,6 +140,15 @@ impl QStorage {
                 GgmlDType::Q5K => cuda::load_quantized(d, as_t_slice::<BlockQ5K>(data)),
                 GgmlDType::Q6K => cuda::load_quantized(d, as_t_slice::<BlockQ6K>(data)),
                 GgmlDType::Q8K => cuda::load_quantized(d, as_t_slice::<BlockQ8K>(data)),
+                GgmlDType::IQ2_XXS => cuda::load_quantized(d, as_t_slice::<BlockIQ2XXS>(data)),
+                GgmlDType::IQ2_XS => cuda::load_quantized(d, as_t_slice::<BlockIQ2XS>(data)),
+                GgmlDType::IQ3_XXS => cuda::load_quantized(d, as_t_slice::<BlockIQ3XXS>(data)),
+                GgmlDType::IQ1_S => cuda::load_quantized(d, as_t_slice::<BlockIQ1S>(data)),
+                GgmlDType::IQ4_NL => cuda::load_quantized(d, as_t_slice::<BlockIQ4NL>(data)),
+                GgmlDType::IQ3_S => cuda::load_quantized(d, as_t_slice::<BlockIQ3S>(data)),
+                GgmlDType::IQ2_S => cuda::load_quantized(d, as_t_slice::<BlockIQ2S>(data)),
+                GgmlDType::IQ4_XS => cuda::load_quantized(d, as_t_slice::<BlockIQ4XS>(data)),
+                GgmlDType::IQ1_M => cuda::load_quantized(d, as_t_slice::<BlockIQ1M>(data)),
                 GgmlDType::BF16 => cuda::load_quantized(d, as_t_slice::<bf16>(data)),
             },
         }
@@ -277,7 +299,11 @@ impl QStorage {
     }
 }
 
+// The Q* and IQ* variant names follow the GGML/GGUF dtype naming (e.g. Q4_0,
+// IQ2_XXS) rather than Rust's UpperCamelCase convention, so the casing lint is
+// allowed for this enum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(non_camel_case_types)]
 pub enum GgmlDType {
     F32,
     F16,
@@ -294,6 +320,15 @@ pub enum GgmlDType {
     Q5K,
     Q6K,
     Q8K,
+    IQ2_XXS,
+    IQ2_XS,
+    IQ3_XXS,
+    IQ1_S,
+    IQ4_NL,
+    IQ3_S,
+    IQ2_S,
+    IQ4_XS,
+    IQ1_M,
 }
 
 impl GgmlDType {
@@ -313,6 +348,15 @@ impl GgmlDType {
             13 => Self::Q5K,
             14 => Self::Q6K,
             15 => Self::Q8K,
+            16 => Self::IQ2_XXS,
+            17 => Self::IQ2_XS,
+            18 => Self::IQ3_XXS,
+            19 => Self::IQ1_S,
+            20 => Self::IQ4_NL,
+            21 => Self::IQ3_S,
+            22 => Self::IQ2_S,
+            23 => Self::IQ4_XS,
+            29 => Self::IQ1_M,
             // https://github.com/ggerganov/ggml/blob/29d87fc6676e7ed0cdfdec0804b06001d9c2bb44/include/ggml.h#L389
             30 => Self::BF16,
             _ => crate::bail!("unknown dtype for tensor {u}"),
@@ -336,6 +380,15 @@ impl GgmlDType {
             Self::Q5K => 13,
             Self::Q6K => 14,
             Self::Q8K => 15,
+            Self::IQ2_XXS => 16,
+            Self::IQ2_XS => 17,
+            Self::IQ3_XXS => 18,
+            Self::IQ1_S => 19,
+            Self::IQ4_NL => 20,
+            Self::IQ3_S => 21,
+            Self::IQ2_S => 22,
+            Self::IQ4_XS => 23,
+            Self::IQ1_M => 29,
             // https://github.com/ggerganov/ggml/blob/29d87fc6676e7ed0cdfdec0804b06001d9c2bb44/include/ggml.h#L389
             Self::BF16 => 30,
         }
@@ -358,6 +411,30 @@ impl GgmlDType {
             Self::Q5K => Box::new(vec![BlockQ5K::zeros(); elem_count / BlockQ5K::BLCK_SIZE]),
             Self::Q6K => Box::new(vec![BlockQ6K::zeros(); elem_count / BlockQ6K::BLCK_SIZE]),
             Self::Q8K => Box::new(vec![BlockQ8K::zeros(); elem_count / BlockQ8K::BLCK_SIZE]),
+            Self::IQ2_XXS => Box::new(vec![
+                BlockIQ2XXS::zeros();
+                elem_count / BlockIQ2XXS::BLCK_SIZE
+            ]),
+            Self::IQ2_XS => Box::new(vec![
+                BlockIQ2XS::zeros();
+                elem_count / BlockIQ2XS::BLCK_SIZE
+            ]),
+            Self::IQ3_XXS => Box::new(vec![
+                BlockIQ3XXS::zeros();
+                elem_count / BlockIQ3XXS::BLCK_SIZE
+            ]),
+            Self::IQ1_S => Box::new(vec![BlockIQ1S::zeros(); elem_count / BlockIQ1S::BLCK_SIZE]),
+            Self::IQ4_NL => Box::new(vec![
+                BlockIQ4NL::zeros();
+                elem_count / BlockIQ4NL::BLCK_SIZE
+            ]),
+            Self::IQ3_S => Box::new(vec![BlockIQ3S::zeros(); elem_count / BlockIQ3S::BLCK_SIZE]),
+            Self::IQ2_S => Box::new(vec![BlockIQ2S::zeros(); elem_count / BlockIQ2S::BLCK_SIZE]),
+            Self::IQ4_XS => Box::new(vec![
+                BlockIQ4XS::zeros();
+                elem_count / BlockIQ4XS::BLCK_SIZE
+            ]),
+            Self::IQ1_M => Box::new(vec![BlockIQ1M::zeros(); elem_count / BlockIQ1M::BLCK_SIZE]),
             Self::BF16 => Box::new(vec![bf16::zeros(); elem_count]),
         }
     }
@@ -379,6 +456,15 @@ impl GgmlDType {
             Self::Q5K => Box::new(as_t_slice::<BlockQ5K>(data).to_vec()),
             Self::Q6K => Box::new(as_t_slice::<BlockQ6K>(data).to_vec()),
             Self::Q8K => Box::new(as_t_slice::<BlockQ8K>(data).to_vec()),
+            Self::IQ2_XXS => Box::new(as_t_slice::<BlockIQ2XXS>(data).to_vec()),
+            Self::IQ2_XS => Box::new(as_t_slice::<BlockIQ2XS>(data).to_vec()),
+            Self::IQ3_XXS => Box::new(as_t_slice::<BlockIQ3XXS>(data).to_vec()),
+            Self::IQ1_S => Box::new(as_t_slice::<BlockIQ1S>(data).to_vec()),
+            Self::IQ4_NL => Box::new(as_t_slice::<BlockIQ4NL>(data).to_vec()),
+            Self::IQ3_S => Box::new(as_t_slice::<BlockIQ3S>(data).to_vec()),
+            Self::IQ2_S => Box::new(as_t_slice::<BlockIQ2S>(data).to_vec()),
+            Self::IQ4_XS => Box::new(as_t_slice::<BlockIQ4XS>(data).to_vec()),
+            Self::IQ1_M => Box::new(as_t_slice::<BlockIQ1M>(data).to_vec()),
             Self::BF16 => Box::new(as_t_slice::<bf16>(data).to_vec()),
         }
     }
@@ -402,6 +488,15 @@ impl GgmlDType {
             Self::Q5K => std::mem::size_of::<BlockQ5K>(),
             Self::Q6K => std::mem::size_of::<BlockQ6K>(),
             Self::Q8K => std::mem::size_of::<BlockQ8K>(),
+            Self::IQ2_XXS => std::mem::size_of::<BlockIQ2XXS>(),
+            Self::IQ2_XS => std::mem::size_of::<BlockIQ2XS>(),
+            Self::IQ3_XXS => std::mem::size_of::<BlockIQ3XXS>(),
+            Self::IQ1_S => std::mem::size_of::<BlockIQ1S>(),
+            Self::IQ4_NL => std::mem::size_of::<BlockIQ4NL>(),
+            Self::IQ3_S => std::mem::size_of::<BlockIQ3S>(),
+            Self::IQ2_S => std::mem::size_of::<BlockIQ2S>(),
+            Self::IQ4_XS => std::mem::size_of::<BlockIQ4XS>(),
+            Self::IQ1_M => std::mem::size_of::<BlockIQ1M>(),
         }
     }
 
@@ -416,7 +511,21 @@ impl GgmlDType {
             Self::Q5_1 => k_quants::QK5_1,
             Self::Q8_0 => k_quants::QK8_0,
             Self::Q8_1 => k_quants::QK8_1,
-            Self::Q2K | Self::Q3K | Self::Q4K | Self::Q5K | Self::Q6K | Self::Q8K => k_quants::QK_K,
+            Self::Q2K
+            | Self::Q3K
+            | Self::Q4K
+            | Self::Q5K
+            | Self::Q6K
+            | Self::Q8K
+            | Self::IQ2_XXS
+            | Self::IQ2_XS
+            | Self::IQ3_XXS
+            | Self::IQ1_S
+            | Self::IQ3_S
+            | Self::IQ2_S
+            | Self::IQ4_XS
+            | Self::IQ1_M => k_quants::QK_K,
+            Self::IQ4_NL => 32,
         }
     }
 }
@@ -536,8 +645,85 @@ impl QTensor {
         Ok(Self {
             storage,
             shape,
-            repacked_qs: OnceLock::new(),
+            repacked_qs: repack::PackedCache::new(),
         })
+    }
+
+    /// Concatenate two-dimensional accelerator-backed quantized tensors by
+    /// rows without dequantizing or requantizing their payload. GGUF rows
+    /// contain an integral number of blocks, so every checkpoint bit is kept.
+    pub fn cat_rows(tensors: &[&QTensor]) -> Result<Self> {
+        let first = tensors
+            .first()
+            .ok_or_else(|| crate::Error::Msg("cannot concatenate zero quantized tensors".into()))?;
+        let (mut rows, cols) = first.shape.dims2()?;
+        let dtype = first.dtype();
+        for tensor in &tensors[1..] {
+            let (tensor_rows, tensor_cols) = tensor.shape.dims2()?;
+            if tensor_cols != cols || tensor.dtype() != dtype {
+                crate::bail!(
+                    "incompatible quantized row concatenation: {:?} {:?} versus {:?} {:?}",
+                    first.shape,
+                    dtype,
+                    tensor.shape,
+                    tensor.dtype()
+                );
+            }
+            rows += tensor_rows;
+        }
+        let storage = match &first.storage {
+            QStorage::Cuda(_) => {
+                let storages = tensors
+                    .iter()
+                    .map(|tensor| match &tensor.storage {
+                        QStorage::Cuda(storage) => Ok(storage),
+                        _ => crate::bail!("quantized row concatenation requires one CUDA device"),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                QStorage::Cuda(cuda::QCudaStorage::cat_rows(&storages)?)
+            }
+            QStorage::Metal(_) => {
+                let storages = tensors
+                    .iter()
+                    .map(|tensor| match &tensor.storage {
+                        QStorage::Metal(storage) => Ok(storage),
+                        _ => crate::bail!("quantized row concatenation requires one Metal device"),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                QStorage::Metal(metal::QMetalStorage::cat_rows(&storages)?)
+            }
+            _ => crate::bail!("quantized row concatenation requires one accelerator device"),
+        };
+        Ok(Self {
+            storage,
+            shape: Shape::from((rows, cols)),
+            repacked_qs: repack::PackedCache::new(),
+        })
+    }
+
+    /// Build a quantized tensor on `device` from raw host bytes, checking the
+    /// byte length against the dtype's block layout. This is the zero-copy
+    /// path for uploading pre-quantized GGUF tensors.
+    pub fn from_cpu_data(
+        data: Vec<u8>,
+        device: &Device,
+        dtype: GgmlDType,
+        shape: &Shape,
+    ) -> Result<Self> {
+        let elem_count = shape.elem_count();
+        let storage = match device {
+            Device::Cuda(cuda) => {
+                QStorage::Cuda(cuda::QCudaStorage::from_cpu_data(cuda, elem_count, dtype, &data)?)
+            }
+            Device::Metal(metal) => {
+                QStorage::Metal(metal::QMetalStorage::from_cpu_data(metal, elem_count, dtype, &data)?)
+            }
+            Device::Cpu => {
+                let q = dtype.from_data(std::borrow::Cow::Owned(data));
+                QStorage::Cpu(q)
+            }
+        };
+        Self::new(storage, shape.clone())
     }
 
     pub fn quantize(src: &Tensor, dtype: GgmlDType) -> Result<Self> {
@@ -557,7 +743,7 @@ impl QTensor {
         Ok(Self {
             storage,
             shape: shape.clone(),
-            repacked_qs: OnceLock::new(),
+            repacked_qs: repack::PackedCache::new(),
         })
     }
 
@@ -593,7 +779,7 @@ impl QTensor {
         Ok(Self {
             storage,
             shape: shape.clone(),
-            repacked_qs: OnceLock::new(),
+            repacked_qs: repack::PackedCache::new(),
         })
     }
 
@@ -637,7 +823,7 @@ impl QTensor {
         Ok(Self {
             storage,
             shape: shape.clone(),
-            repacked_qs: OnceLock::new(),
+            repacked_qs: repack::PackedCache::new(),
         })
     }
 
@@ -666,8 +852,112 @@ impl QTensor {
         Ok(Self {
             storage,
             shape: shape.clone(),
-            repacked_qs: OnceLock::new(),
+            repacked_qs: repack::PackedCache::new(),
         })
+    }
+
+    /// Whether `device` can quantize to `dtype` natively (on-device) rather
+    /// than falling back to a CPU quantize plus upload.
+    pub fn supports_native_quantize(device: &Device, dtype: GgmlDType) -> bool {
+        match device {
+            Device::Cpu => true,
+            Device::Cuda(_) => {
+                matches!(
+                    dtype,
+                    GgmlDType::Q4K | GgmlDType::Q6K | GgmlDType::Q8_0 | GgmlDType::Q8_1
+                )
+            }
+            Device::Metal(_) => false,
+        }
+    }
+
+    /// Like [`QTensor::quantize`] but takes ownership of `src`, dropping the
+    /// intermediate flattened and dtype-converted tensors as soon as they are
+    /// no longer needed so that large weights do not stay resident while they
+    /// are quantized.
+    pub fn quantize_owned(src: Tensor, dtype: GgmlDType) -> Result<Self> {
+        let shape = src.shape().clone();
+        let block_size = dtype.block_size();
+        check_shape(&shape, block_size)?;
+        let elem_count = shape.elem_count();
+        if elem_count % block_size != 0 {
+            crate::bail!(
+                "tensor size ({shape:?}) is not divisible by block size {}",
+                block_size
+            )
+        }
+        let src = if src.dtype() != crate::DType::F32 {
+            let converted = src.to_dtype(crate::DType::F32)?;
+            drop(src);
+            converted
+        } else {
+            src
+        };
+        let src = {
+            let flattened = src.flatten_all()?;
+            drop(src);
+            flattened
+        };
+        let mut storage = src.device().qzeros(elem_count, dtype)?;
+        storage.quantize(&src.storage())?;
+        Ok(Self {
+            storage,
+            shape,
+            repacked_qs: repack::PackedCache::new(),
+        })
+    }
+
+    /// Quantize `src` (on any device) to `dtype` and place the result on
+    /// `device`. Accelerator targets that cannot quantize natively first
+    /// quantize on the CPU and upload the raw bytes, avoiding a second
+    /// requantization on the device.
+    pub fn quantize_on_device(src: &Tensor, dtype: GgmlDType, device: &Device) -> Result<Self> {
+        let shape = src.shape().clone();
+        let block_size = dtype.block_size();
+        check_shape(&shape, block_size)?;
+        let elem_count = shape.elem_count();
+        if elem_count % block_size != 0 {
+            crate::bail!(
+                "tensor size ({shape:?}) is not divisible by block size {}",
+                block_size
+            )
+        }
+
+        match device {
+            Device::Metal(_) | Device::Cuda(_) => {
+                let cpu_src = src.to_device(&Device::Cpu)?;
+                let cpu_src = if cpu_src.dtype() != crate::DType::F32 {
+                    cpu_src.to_dtype(crate::DType::F32)?.flatten_all()?
+                } else {
+                    cpu_src.flatten_all()?
+                };
+                let mut cpu_storage = Device::Cpu.qzeros(elem_count, dtype)?;
+                cpu_storage.quantize(&cpu_src.storage())?;
+                let data = cpu_storage.data()?;
+                let storage = match device {
+                    Device::Metal(metal) => {
+                        let storage =
+                            metal::QMetalStorage::from_cpu_data(metal, elem_count, dtype, data.as_ref())?;
+                        QStorage::Metal(storage)
+                    }
+                    Device::Cuda(cuda) => {
+                        let storage =
+                            cuda::QCudaStorage::from_cpu_data(cuda, elem_count, dtype, data.as_ref())?;
+                        QStorage::Cuda(storage)
+                    }
+                    Device::Cpu => unreachable!(),
+                };
+                Ok(Self {
+                    storage,
+                    shape,
+                    repacked_qs: repack::PackedCache::new(),
+                })
+            }
+            _ => {
+                let src = src.to_device(device)?;
+                Self::quantize(&src, dtype)
+            }
+        }
     }
 
     pub fn dtype(&self) -> GgmlDType {
@@ -755,6 +1045,10 @@ impl QTensor {
         self.storage.data()
     }
 
+    /// Applies weights `[experts, n, k]` to inputs `[tokens, slots, k]`, returning `[tokens, topk, n]`.
+    /// Ids have shape `[tokens, topk]`; slots is one or topk.
+    /// The caller applies routing weights and reduces across selected experts.
+    /// Metal requires contiguous F32 inputs, U32 ids, and k divisible by 32; invalid ids produce zero rows.
     pub fn indexed_moe_forward(&self, x: &Tensor, ids: &Tensor) -> Result<Tensor> {
         match &self.storage {
             QStorage::Cuda(s) => match (&*x.storage(), &*ids.storage()) {
@@ -776,6 +1070,25 @@ impl QTensor {
                 _ => {
                     panic!("Non-cuda indexed_moe_forward is not implemented!");
                 }
+            },
+            #[cfg(feature = "metal")]
+            QStorage::Metal(s) => match (&*x.storage(), &*ids.storage()) {
+                (Storage::Metal(x_storage), Storage::Metal(ids_storage)) => {
+                    let (storage, out_shape) = s.indexed_moe_forward(
+                        self.shape(),
+                        x_storage,
+                        x.layout(),
+                        ids_storage,
+                        ids.layout(),
+                    )?;
+                    Ok(crate::tensor::from_storage(
+                        Storage::Metal(storage),
+                        out_shape,
+                        crate::op::BackpropOp::none(),
+                        false,
+                    ))
+                }
+                _ => crate::bail!("Metal indexed MoE requires Metal input and expert ids"),
             },
             _ => {
                 panic!("indexed_moe_forward is not implemented in this platform!");
@@ -896,6 +1209,274 @@ impl QMatMul {
     }
 }
 
+impl QTensor {
+    /// Fused m==1 matmul over same-dtype tensors sharing one lhs (e.g. qkv or gate+up in
+    /// decode): one lhs quantization and one parallel region. None when unsupported.
+    pub fn gemv_fused_shared_lhs(ts: &[&Self], lhs: &Tensor) -> Result<Option<Vec<Tensor>>> {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if ts.is_empty() || !lhs.device().is_cpu() || lhs.dtype() != crate::DType::F32 {
+                return Ok(None);
+            }
+            if !lhs.is_contiguous() {
+                return Ok(None);
+            }
+            let dims = lhs.dims();
+            let Some((&k, batch)) = dims.split_last() else {
+                return Ok(None);
+            };
+            if batch.iter().product::<usize>() != 1 {
+                return Ok(None);
+            }
+            let mut ns = Vec::with_capacity(ts.len());
+            let mut parts: Vec<(&dyn QuantizedType, &repack::PackedCache)> =
+                Vec::with_capacity(ts.len());
+            for t in ts {
+                let (n, tk) = t.shape.dims2()?;
+                if tk != k {
+                    return Ok(None);
+                }
+                let QStorage::Cpu(s) = &t.storage else {
+                    return Ok(None);
+                };
+                ns.push(n);
+                parts.push((s.as_ref(), &t.repacked_qs));
+            }
+            let storage = lhs.storage();
+            let crate::Storage::Cpu(cpu) = &*storage else {
+                return Ok(None);
+            };
+            let slice = cpu.as_slice::<f32>()?;
+            let offset = lhs.layout().start_offset();
+            let slice = &slice[offset..offset + k];
+            let mut dsts: Vec<Vec<f32>> = ns.iter().map(|&n| vec![0f32; n]).collect();
+            if !repack::try_gemv_fused(k, slice, &parts, &mut dsts)? {
+                return Ok(None);
+            }
+            drop(storage);
+            let outs = dsts
+                .into_iter()
+                .zip(&ns)
+                .map(|(d, &n)| {
+                    let mut shape = dims.to_vec();
+                    *shape.last_mut().unwrap() = n;
+                    Tensor::from_vec(d, shape, &crate::Device::Cpu)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Some(outs))
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            // the fused kernel is 512-bit only; downlevel tiers fall through to
+            // per-matmul calls which dispatch to the 256-bit kernels
+            if repack_x86::level() != Some(repack_x86::X86Level::Avx512Vnni) {
+                return Ok(None);
+            }
+            if ts.is_empty() || !lhs.device().is_cpu() || lhs.dtype() != crate::DType::F32 {
+                return Ok(None);
+            }
+            if !lhs.is_contiguous() {
+                return Ok(None);
+            }
+            let dims = lhs.dims();
+            let Some((&k, batch)) = dims.split_last() else {
+                return Ok(None);
+            };
+            let m: usize = batch.iter().product();
+            if m == 0 {
+                return Ok(None);
+            }
+            let dtype = ts[0].dtype();
+            let mut shapes = Vec::with_capacity(ts.len());
+            for t in ts {
+                let Ok((n, tk)) = t.shape.dims2() else {
+                    return Ok(None);
+                };
+                if tk != k
+                    || t.dtype() != dtype
+                    || !matches!(&t.storage, QStorage::Cpu(_))
+                    || !repack_x86::select(dtype, m, n, k)
+                {
+                    return Ok(None);
+                }
+                shapes.push(n);
+            }
+            let guard = lhs.storage();
+            let crate::Storage::Cpu(cpu) = &*guard else {
+                return Ok(None);
+            };
+            let slice = cpu.as_slice::<f32>()?;
+            let offset = lhs.layout().start_offset();
+            let lhs_data = &slice[offset..offset + m * k];
+            let lhs_q = repack_x86::quantize_lhs(lhs_data, m, k);
+            let packs: Vec<&repack_x86::PackedX86> = ts
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    let n = shapes[i];
+                    t.repacked_qs
+                        .x86_get_or_init(|| repack_x86::pack(dtype, t.storage_ref(), n, k))
+                })
+                .collect();
+            let parts: Vec<(&repack_x86::PackedX86, usize)> = packs
+                .iter()
+                .zip(shapes.iter())
+                .map(|(p, &n)| (*p, n))
+                .collect();
+            let mut dsts: Vec<Vec<f32>> = shapes.iter().map(|&n| vec![0f32; m * n]).collect();
+            repack_x86::gemv_fused(&parts, &lhs_q, m, k, &mut dsts);
+            drop(guard);
+            let mut out = Vec::with_capacity(ts.len());
+            let mut out_dims = dims.to_vec();
+            for (dst, &n) in dsts.into_iter().zip(shapes.iter()) {
+                *out_dims.last_mut().unwrap() = n;
+                out.push(Tensor::from_vec(
+                    dst,
+                    out_dims.clone(),
+                    &crate::Device::Cpu,
+                )?);
+            }
+            Ok(Some(out))
+        }
+
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            let _ = (ts, lhs);
+            Ok(None)
+        }
+    }
+}
+
+impl QTensor {
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn storage_ref(&self) -> &dyn QuantizedType {
+        match &self.storage {
+            QStorage::Cpu(s) => s.as_ref(),
+            _ => unreachable!("cpu-only path"),
+        }
+    }
+
+    /// Indexed (MoE) matmul over stacked expert weights [n_experts, n_out, k]: each
+    /// (token, expert-id) pair gemvs against its expert's rows via the repacked cache.
+    /// Returns None when the layout, dtype, or device is unsupported.
+    pub fn indexed_gemv(&self, x: &Tensor, ids: &Tensor) -> Result<Option<Tensor>> {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if !x.device().is_cpu()
+                || !matches!(x.dtype(), crate::DType::F32 | crate::DType::BF16)
+                || !x.is_contiguous()
+            {
+                return Ok(None);
+            }
+            let Ok((n_experts, n_out, k)) = self.shape.dims3() else {
+                return Ok(None);
+            };
+            let Ok((batch, x_t, xk)) = x.dims3() else {
+                return Ok(None);
+            };
+            let Ok((ids_b, topk)) = ids.dims2() else {
+                return Ok(None);
+            };
+            if xk != k || ids_b != batch || (x_t != 1 && x_t != topk) {
+                return Ok(None);
+            }
+            let QStorage::Cpu(storage) = &self.storage else {
+                return Ok(None);
+            };
+            let ids_v: Vec<u32> = ids
+                .to_dtype(crate::DType::U32)?
+                .flatten_all()?
+                .to_vec1::<u32>()?;
+            if ids_v.iter().any(|&e| e as usize >= n_experts) {
+                crate::bail!("expert index out of range");
+            }
+            let guard = x.storage();
+            let crate::Storage::Cpu(cpu) = &*guard else {
+                return Ok(None);
+            };
+            let offset = x.layout().start_offset();
+            let n_rows = batch * x_t;
+            let widened;
+            let lhs: &[f32] = if x.dtype() == crate::DType::BF16 {
+                let bslice = cpu.as_slice::<half::bf16>()?;
+                widened = widen_bf16(&bslice[offset..offset + n_rows * k]);
+                &widened
+            } else {
+                let slice = cpu.as_slice::<f32>()?;
+                &slice[offset..offset + n_rows * k]
+            };
+            let mut dst = vec![0f32; batch * topk * n_out];
+            let ok = repack::try_indexed_gemv(
+                storage.as_ref(),
+                &self.repacked_qs,
+                n_experts,
+                n_out,
+                k,
+                lhs,
+                n_rows,
+                &ids_v,
+                topk,
+                &mut dst,
+            )?;
+            drop(guard);
+            if !ok {
+                return Ok(None);
+            }
+            let out = Tensor::from_vec(dst, (batch, topk, n_out), &crate::Device::Cpu)?;
+            if x.dtype() == crate::DType::BF16 {
+                Ok(Some(out.to_dtype(crate::DType::BF16)?))
+            } else {
+                Ok(Some(out))
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let _ = (x, ids);
+            Ok(None)
+        }
+    }
+}
+
+fn widen_bf16(src: &[half::bf16]) -> Vec<f32> {
+    let mut out: Vec<f32> = Vec::with_capacity(src.len());
+    let out_ptr = out.as_mut_ptr() as usize;
+    let n_units = src.len().div_ceil(WIDEN_CHUNK);
+    crate::utils::barrier_pool().execute_chunked(n_units, |range| {
+        let out_ptr = out_ptr as *mut f32;
+        for unit in range {
+            let lo = unit * WIDEN_CHUNK;
+            let hi = src.len().min(lo + WIDEN_CHUNK);
+            for (i, v) in src[lo..hi].iter().enumerate() {
+                unsafe { *out_ptr.add(lo + i) = v.to_f32() };
+            }
+        }
+    });
+    // SAFETY: every element written by exactly one unit.
+    unsafe { out.set_len(src.len()) };
+    out
+}
+
+fn narrow_bf16(src: &[f32]) -> Vec<half::bf16> {
+    let mut out: Vec<half::bf16> = Vec::with_capacity(src.len());
+    let out_ptr = out.as_mut_ptr() as usize;
+    let n_units = src.len().div_ceil(WIDEN_CHUNK);
+    crate::utils::barrier_pool().execute_chunked(n_units, |range| {
+        let out_ptr = out_ptr as *mut half::bf16;
+        for unit in range {
+            let lo = unit * WIDEN_CHUNK;
+            let hi = src.len().min(lo + WIDEN_CHUNK);
+            for (i, v) in src[lo..hi].iter().enumerate() {
+                unsafe { *out_ptr.add(lo + i) = half::bf16::from_f32(*v) };
+            }
+        }
+    });
+    // SAFETY: every element written by exactly one unit.
+    unsafe { out.set_len(src.len()) };
+    out
+}
+
+const WIDEN_CHUNK: usize = 32 * 1024;
+
 impl crate::CustomOp1 for QTensor {
     fn name(&self) -> &'static str {
         "qmatmul"
@@ -934,46 +1515,19 @@ impl crate::CustomOp1 for QTensor {
                     &slice[layout.start_offset()..layout.start_offset() + src_shape.elem_count()];
                 let mut dst_storage = vec![0f32; dst_shape.elem_count()];
 
-                // Try the 8-column BlockQ4Kx8 repacked path.
-                #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
-                if self_storage.dtype() == GgmlDType::Q4K && n.is_multiple_of(8) {
-                    use zerocopy::{FromBytes, IntoBytes};
-
-                    let total_blocks =
-                        self_storage.storage_size_in_bytes() / std::mem::size_of::<BlockQ4K>();
-                    let repacked = self.repacked_qs.get_or_init(|| {
-                        let blocks = unsafe {
-                            std::slice::from_raw_parts(
-                                self_storage.as_ptr() as *const BlockQ4K,
-                                total_blocks,
-                            )
-                        };
-                        let packed = k_quants::pack_to_q4kx8(blocks, n);
-                        Some(packed.as_bytes().to_vec())
-                    });
-                    if let Some(repacked_bytes) = repacked {
-                        let block_x8: &[BlockQ4Kx8] =
-                            <[BlockQ4Kx8]>::ref_from_bytes(repacked_bytes).map_err(|_| {
-                                crate::Error::Msg(
-                                    "repacked_qs alignment invariant violated".to_string(),
-                                )
-                            })?;
-
-                        k_quants::matmul_q4k_x8(
-                            (dst_shape.elem_count() / n, k, n),
-                            slice,
-                            block_x8,
-                            &mut dst_storage,
-                        )?;
-                        return Ok((crate::CpuStorage::F32(dst_storage), dst_shape));
-                    }
-                }
-
-                self_storage.matmul_t(
-                    (dst_shape.elem_count() / n, k, n),
+                let mkn = (dst_shape.elem_count() / n, k, n);
+                let used_packed = repack::try_matmul_f32(
+                    self_storage.as_ref(),
+                    &self.repacked_qs,
+                    mkn,
                     slice,
                     &mut dst_storage,
                 )?;
+                if used_packed {
+                    return Ok((crate::CpuStorage::F32(dst_storage), dst_shape));
+                }
+
+                self_storage.matmul_t(mkn, slice, &mut dst_storage)?;
                 Ok((crate::CpuStorage::F32(dst_storage), dst_shape))
             }
             DType::F16 => {
@@ -988,7 +1542,29 @@ impl crate::CustomOp1 for QTensor {
                 )?;
                 Ok((crate::CpuStorage::F16(dst_storage), dst_shape))
             }
-            _ => crate::bail!("Expected f32/f16"),
+            DType::BF16 => {
+                // widen to f32 once and take the repacked path; output stays bf16
+                let slice = storage.as_slice::<half::bf16>()?;
+                let slice =
+                    &slice[layout.start_offset()..layout.start_offset() + src_shape.elem_count()];
+                let lhs = widen_bf16(slice);
+                let mut dst_storage = vec![0f32; dst_shape.elem_count()];
+
+                let mkn = (dst_shape.elem_count() / n, k, n);
+                let used_packed = repack::try_matmul_f32(
+                    self_storage.as_ref(),
+                    &self.repacked_qs,
+                    mkn,
+                    &lhs,
+                    &mut dst_storage,
+                )?;
+                if !used_packed {
+                    self_storage.matmul_t(mkn, &lhs, &mut dst_storage)?;
+                }
+                let dst: Vec<half::bf16> = narrow_bf16(&dst_storage);
+                Ok((crate::CpuStorage::BF16(dst), dst_shape))
+            }
+            _ => crate::bail!("Expected f32/f16/bf16"),
         }
     }
 

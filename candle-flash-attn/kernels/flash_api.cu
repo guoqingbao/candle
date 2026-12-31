@@ -81,6 +81,10 @@ extern "C" void run_mha(
     int32_t *mm_prefix_ranges_ptr,
     uint32_t mm_prefix_range_batch_stride,
     int max_mm_prefix_ranges,
+
+    int num_splits,
+    void *softmax_lseaccum_ptr,
+    void *oaccum_ptr,
     void *stream_ptr
 ) {
     Flash_fwd_params params;
@@ -158,7 +162,9 @@ extern "C" void run_mha(
     params.window_size_right = window_size_right;
 
     params.is_seqlens_k_cumulative = true;
-    params.num_splits = 1;
+    params.num_splits = num_splits;
+    params.softmax_lseaccum_ptr = softmax_lseaccum_ptr;
+    params.oaccum_ptr = oaccum_ptr;
     params.unpadded_lse = unpadded_lse;
 
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);

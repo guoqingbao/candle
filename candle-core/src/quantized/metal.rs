@@ -4,6 +4,8 @@ use crate::{DType, Layout, MetalDevice, MetalStorage, Result, Shape, D};
 use candle_metal_kernels::metal::Buffer;
 use std::sync::Arc;
 
+mod moe;
+
 pub struct QMetalStorage {
     dtype: GgmlDType,
     device: MetalDevice,
@@ -25,8 +27,59 @@ impl QMetalStorage {
         })
     }
 
+    /// Concatenate the raw rows of several same-dtype quantized Metal buffers
+    /// into one, without dequantizing.
+    pub(crate) fn cat_rows(storages: &[&Self]) -> Result<Self> {
+        let first = storages
+            .first()
+            .ok_or_else(|| crate::Error::Msg("cannot concatenate zero quantized tensors".into()))?;
+        if storages.iter().any(|s| s.dtype != first.dtype) {
+            crate::bail!("cannot concatenate quantized Metal tensors with different dtypes");
+        }
+        let byte_len: usize = storages.iter().map(|s| s.buffer.length() as usize).sum();
+        let buffer = first.device.allocate_zeros(byte_len)?;
+        let mut blit = first.device.blit_command_encoder()?;
+        blit.set_label("quantized_row_concat");
+        let mut offset = 0usize;
+        for storage in storages {
+            let length = storage.buffer.length() as usize;
+            blit.copy_from_buffer(&storage.buffer, 0, &buffer, offset, length);
+            offset += length;
+        }
+        first.device.wait_until_completed()?;
+        Ok(Self {
+            dtype: first.dtype,
+            device: first.device.clone(),
+            buffer,
+        })
+    }
+
     pub fn dtype(&self) -> GgmlDType {
         self.dtype
+    }
+
+    /// Build a Metal quantized storage from raw host bytes, checking the byte
+    /// length against the dtype's block layout.
+    pub(crate) fn from_cpu_data(
+        device: &MetalDevice,
+        elem_count: usize,
+        dtype: GgmlDType,
+        data: &[u8],
+    ) -> Result<Self> {
+        let size = elem_count * dtype.type_size() / dtype.block_size();
+        if data.len() != size {
+            crate::bail!(
+                "invalid quantized metal upload size: got {}, expected {}",
+                data.len(),
+                size
+            );
+        }
+        let buffer = device.new_buffer_with_data(data)?;
+        Ok(Self {
+            buffer,
+            device: device.clone(),
+            dtype,
+        })
     }
 
     pub fn device(&self) -> &MetalDevice {
@@ -114,6 +167,42 @@ impl QMetalStorage {
             GgmlDType::Q8K => {
                 let vec: Vec<crate::quantized::BlockQ8K> = read_to_vec(&buffer, block_len);
                 crate::quantized::BlockQ8K::to_float(&vec, &mut out);
+            }
+            GgmlDType::IQ2_XXS => {
+                let vec: Vec<crate::quantized::BlockIQ2XXS> = read_to_vec(&buffer, block_len);
+                crate::quantized::BlockIQ2XXS::to_float(&vec, &mut out);
+            }
+            GgmlDType::IQ2_XS => {
+                let vec: Vec<crate::quantized::BlockIQ2XS> = read_to_vec(&buffer, block_len);
+                crate::quantized::BlockIQ2XS::to_float(&vec, &mut out);
+            }
+            GgmlDType::IQ3_XXS => {
+                let vec: Vec<crate::quantized::BlockIQ3XXS> = read_to_vec(&buffer, block_len);
+                crate::quantized::BlockIQ3XXS::to_float(&vec, &mut out);
+            }
+            GgmlDType::IQ4_XS => {
+                let vec: Vec<crate::quantized::BlockIQ4XS> = read_to_vec(&buffer, block_len);
+                crate::quantized::BlockIQ4XS::to_float(&vec, &mut out);
+            }
+            GgmlDType::IQ1_S => {
+                let vec: Vec<crate::quantized::BlockIQ1S> = read_to_vec(&buffer, block_len);
+                crate::quantized::BlockIQ1S::to_float(&vec, &mut out);
+            }
+            GgmlDType::IQ4_NL => {
+                let vec: Vec<crate::quantized::BlockIQ4NL> = read_to_vec(&buffer, block_len);
+                crate::quantized::BlockIQ4NL::to_float(&vec, &mut out);
+            }
+            GgmlDType::IQ3_S => {
+                let vec: Vec<crate::quantized::BlockIQ3S> = read_to_vec(&buffer, block_len);
+                crate::quantized::BlockIQ3S::to_float(&vec, &mut out);
+            }
+            GgmlDType::IQ2_S => {
+                let vec: Vec<crate::quantized::BlockIQ2S> = read_to_vec(&buffer, block_len);
+                crate::quantized::BlockIQ2S::to_float(&vec, &mut out);
+            }
+            GgmlDType::IQ1_M => {
+                let vec: Vec<crate::quantized::BlockIQ1M> = read_to_vec(&buffer, block_len);
+                crate::quantized::BlockIQ1M::to_float(&vec, &mut out);
             }
         }
 
@@ -497,6 +586,15 @@ impl From<GgmlDType> for candle_metal_kernels::GgmlDType {
             GgmlDType::F16 => candle_metal_kernels::GgmlDType::F16,
             GgmlDType::F32 => candle_metal_kernels::GgmlDType::F32,
             GgmlDType::BF16 => candle_metal_kernels::GgmlDType::BF16,
+            GgmlDType::IQ2_XXS => candle_metal_kernels::GgmlDType::IQ2_XXS,
+            GgmlDType::IQ2_XS => candle_metal_kernels::GgmlDType::IQ2_XS,
+            GgmlDType::IQ3_XXS => candle_metal_kernels::GgmlDType::IQ3_XXS,
+            GgmlDType::IQ1_S => candle_metal_kernels::GgmlDType::IQ1_S,
+            GgmlDType::IQ4_NL => candle_metal_kernels::GgmlDType::IQ4_NL,
+            GgmlDType::IQ3_S => candle_metal_kernels::GgmlDType::IQ3_S,
+            GgmlDType::IQ2_S => candle_metal_kernels::GgmlDType::IQ2_S,
+            GgmlDType::IQ4_XS => candle_metal_kernels::GgmlDType::IQ4_XS,
+            GgmlDType::IQ1_M => candle_metal_kernels::GgmlDType::IQ1_M,
         }
     }
 }

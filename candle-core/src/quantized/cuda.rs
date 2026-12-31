@@ -102,6 +102,78 @@ fn quantize_q8_1(
     Ok(())
 }
 
+fn quantize_q4_k(
+    src: &CudaView<f32>,
+    dst: &mut CudaSlice<u8>,
+    elem_count: usize,
+    dev: &CudaDevice,
+) -> Result<()> {
+    let kx_padded = pad(elem_count, MATRIX_ROW_PADDING);
+    let num_blocks = ceil_div(kx_padded, CUDA_QUANTIZE_BLOCK_SIZE);
+    let func = dev.get_or_load_func("quantize_q4_k", &candle_kernels::QUANTIZED)?;
+    let cfg = cudarc::driver::LaunchConfig {
+        // The canonical K-quant search is implemented per 256-value block, so
+        // launch one thread per block.
+        grid_dim: (num_blocks as u32, 1, 1),
+        block_dim: (1, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let mut builder = func.builder();
+    builder.arg(src);
+    builder.arg(dst);
+    barg!(builder, num_blocks as i32, elem_count as i32);
+    unsafe { builder.launch(cfg) }.w()?;
+    Ok(())
+}
+
+fn quantize_q6_k(
+    src: &CudaView<f32>,
+    dst: &mut CudaSlice<u8>,
+    elem_count: usize,
+    dev: &CudaDevice,
+) -> Result<()> {
+    assert!(
+        elem_count % CUDA_QUANTIZE_BLOCK_SIZE == 0,
+        "invalid tensor for quantization!"
+    );
+    let nb_k = elem_count / CUDA_QUANTIZE_BLOCK_SIZE;
+    let func = dev.get_or_load_func("quantize_q6_k", &candle_kernels::QUANTIZED)?;
+    let cfg = cudarc::driver::LaunchConfig {
+        grid_dim: (nb_k as u32, 1, 1),
+        block_dim: (1, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let mut builder = func.builder();
+    builder.arg(src);
+    builder.arg(dst);
+    barg!(builder, 1i32, elem_count as i32);
+    unsafe { builder.launch(cfg) }.w()?;
+    Ok(())
+}
+
+fn quantize_q8_0(
+    src: &CudaView<f32>,
+    dst: &mut CudaSlice<u8>,
+    k: usize,
+    ky: usize,
+    dev: &CudaDevice,
+) -> Result<()> {
+    let kx_padded = pad(k, GgmlDType::Q8_0.block_size());
+    let num_blocks_per_row = ceil_div(kx_padded, GgmlDType::Q8_0.block_size());
+    let func = dev.get_or_load_func("quantize_q8_0", &candle_kernels::QUANTIZED)?;
+    let cfg = cudarc::driver::LaunchConfig {
+        grid_dim: (num_blocks_per_row as u32, ky as u32, 1),
+        block_dim: (GgmlDType::Q8_0.block_size() as u32, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let mut builder = func.builder();
+    builder.arg(src);
+    builder.arg(dst);
+    barg!(builder, k as i32, kx_padded as i32);
+    unsafe { builder.launch(cfg) }.w()?;
+    Ok(())
+}
+
 fn dequantize_f32(
     data: &PaddedCudaSlice,
     dtype: GgmlDType,
@@ -131,6 +203,20 @@ fn dequantize_f32(
         GgmlDType::Q5K => ("dequantize_block_q5_K_f32", true, 64, nb),
         GgmlDType::Q6K => ("dequantize_block_q6_K_f32", true, 64, nb),
         GgmlDType::Q8K => ("dequantize_block_q8_K_f32", true, 32, nb),
+        GgmlDType::IQ2_XXS => ("dequantize_block_iq2_xxs_f32", true, 32, nb),
+        GgmlDType::IQ2_XS => ("dequantize_block_iq2_xs_f32", true, 32, nb),
+        GgmlDType::IQ3_XXS => ("dequantize_block_iq3_xxs_f32", true, 32, nb),
+        GgmlDType::IQ1_S => ("dequantize_block_iq1_s_f32", true, 32, nb),
+        GgmlDType::IQ4_NL => (
+            "dequantize_block_iq4_nl_f32",
+            true,
+            32,
+            ceil_div(elem_count, GgmlDType::IQ4_NL.block_size()),
+        ),
+        GgmlDType::IQ3_S => ("dequantize_block_iq3_s_f32", true, 32, nb),
+        GgmlDType::IQ2_S => ("dequantize_block_iq2_s_f32", true, 32, nb),
+        GgmlDType::IQ4_XS => ("dequantize_block_iq4_xs_f32", true, 32, nb),
+        GgmlDType::IQ1_M => ("dequantize_block_iq1_m_f32", true, 32, nb),
         _ => crate::bail!("unsupported dtype for dequantize {dtype:?}"),
     };
     let func = dev.get_or_load_func(kernel_name, &candle_kernels::QUANTIZED)?;
@@ -191,6 +277,20 @@ fn dequantize_f16(
         GgmlDType::Q5K => ("dequantize_block_q5_K_f16", true, 64, nb),
         GgmlDType::Q6K => ("dequantize_block_q6_K_f16", true, 64, nb),
         GgmlDType::Q8K => ("dequantize_block_q8_K_f16", true, 32, nb),
+        GgmlDType::IQ2_XXS => ("dequantize_block_iq2_xxs_f16", true, 32, nb),
+        GgmlDType::IQ2_XS => ("dequantize_block_iq2_xs_f16", true, 32, nb),
+        GgmlDType::IQ3_XXS => ("dequantize_block_iq3_xxs_f16", true, 32, nb),
+        GgmlDType::IQ1_S => ("dequantize_block_iq1_s_f16", true, 32, nb),
+        GgmlDType::IQ4_NL => (
+            "dequantize_block_iq4_nl_f16",
+            true,
+            32,
+            ceil_div(elem_count, GgmlDType::IQ4_NL.block_size()),
+        ),
+        GgmlDType::IQ3_S => ("dequantize_block_iq3_s_f16", true, 32, nb),
+        GgmlDType::IQ2_S => ("dequantize_block_iq2_s_f16", true, 32, nb),
+        GgmlDType::IQ4_XS => ("dequantize_block_iq4_xs_f16", true, 32, nb),
+        GgmlDType::IQ1_M => ("dequantize_block_iq1_m_f16", true, 32, nb),
         _ => crate::bail!("unsupported dtype for dequantize {dtype:?}"),
     };
     let func = dev.get_or_load_func(kernel_name, &candle_kernels::QUANTIZED)?;
@@ -546,6 +646,15 @@ fn indexed_moe_forward_fused_q8_1_input(
         GgmlDType::Q5K => "indexed_moe_forward_q5k_q8_1",
         GgmlDType::Q6K => "indexed_moe_forward_q6k_q8_1",
         GgmlDType::Q8_0 => "indexed_moe_forward_q8_0_q8_1",
+        GgmlDType::IQ2_XXS => "indexed_moe_forward_iq2_xxs_q8_1",
+        GgmlDType::IQ2_XS => "indexed_moe_forward_iq2_xs_q8_1",
+        GgmlDType::IQ3_XXS => "indexed_moe_forward_iq3_xxs_q8_1",
+        GgmlDType::IQ4_XS => "indexed_moe_forward_iq4_xs_q8_1",
+        GgmlDType::IQ1_S => "indexed_moe_forward_iq1_s_q8_1",
+        GgmlDType::IQ4_NL => "indexed_moe_forward_iq4_nl_q8_1",
+        GgmlDType::IQ3_S => "indexed_moe_forward_iq3_s_q8_1",
+        GgmlDType::IQ2_S => "indexed_moe_forward_iq2_s_q8_1",
+        GgmlDType::IQ1_M => "indexed_moe_forward_iq1_m_q8_1",
         _ => crate::bail!("unsupported dtype for indexed_moe_forward {w_dtype:?}"),
     };
     let func = dev.get_or_load_func(kernel_name, &candle_kernels::QUANTIZED)?;
@@ -600,6 +709,15 @@ impl QCudaStorage {
                 | GgmlDType::Q4K
                 | GgmlDType::Q5K
                 | GgmlDType::Q6K
+                | GgmlDType::IQ2_XXS
+                | GgmlDType::IQ2_XS
+                | GgmlDType::IQ3_XXS
+                | GgmlDType::IQ4_XS
+                | GgmlDType::IQ1_S
+                | GgmlDType::IQ4_NL
+                | GgmlDType::IQ3_S
+                | GgmlDType::IQ2_S
+                | GgmlDType::IQ1_M
         ) {
             let input_storage = input.as_cuda_slice::<f32>()?;
             let ids_storage = ids.as_cuda_slice::<u32>()?;
@@ -644,6 +762,62 @@ impl QCudaStorage {
         &self.device
     }
 
+    /// Concatenate the raw quantized rows of several same-dtype storages into
+    /// one, without dequantizing. GGUF rows contain a whole number of blocks,
+    /// so every checkpoint byte is preserved.
+    pub(crate) fn cat_rows(storages: &[&Self]) -> Result<Self> {
+        let first = storages
+            .first()
+            .ok_or_else(|| crate::Error::Msg("cannot concatenate zero quantized tensors".into()))?;
+        if storages.iter().any(|s| s.dtype != first.dtype) {
+            crate::bail!("cannot concatenate quantized CUDA tensors with different dtypes");
+        }
+        let len: usize = storages.iter().map(|s| s.data.len).sum();
+        let padding = MATRIX_ROW_PADDING * first.dtype.type_size() / first.dtype.block_size();
+        let mut inner = unsafe { first.device.alloc::<u8>(len + padding)? };
+        let mut offset = 0usize;
+        for storage in storages {
+            let src = storage.data.inner.slice(..storage.data.len);
+            let mut dst = inner.slice_mut(offset..offset + storage.data.len);
+            first.device.memcpy_dtod(&src, &mut dst)?;
+            offset += storage.data.len;
+        }
+        Ok(Self {
+            data: PaddedCudaSlice { inner, len },
+            dtype: first.dtype,
+            device: first.device.clone(),
+        })
+    }
+
+    /// Upload raw quantized bytes from the host, checking the size against the
+    /// dtype's block layout.
+    pub(crate) fn from_cpu_data(
+        device: &CudaDevice,
+        elem_count: usize,
+        dtype: GgmlDType,
+        data: &[u8],
+    ) -> Result<Self> {
+        let size_in_bytes = ceil_div(elem_count, dtype.block_size()) * dtype.type_size();
+        if data.len() != size_in_bytes {
+            crate::bail!(
+                "invalid quantized cuda upload size: got {}, expected {}",
+                data.len(),
+                size_in_bytes
+            );
+        }
+        let padded_len = data.len() + MATRIX_ROW_PADDING * dtype.type_size() / dtype.block_size();
+        let mut inner = unsafe { device.alloc::<u8>(padded_len)? };
+        device.memcpy_htod(data, &mut inner.slice_mut(..data.len()))?;
+        Ok(Self {
+            data: PaddedCudaSlice {
+                inner,
+                len: data.len(),
+            },
+            device: device.clone(),
+            dtype,
+        })
+    }
+
     pub fn dequantize(&self, elem_count: usize) -> Result<CudaStorage> {
         fn deq<T: GgmlType>(buffer: &[u8], n: usize, dst: &mut [f32]) {
             let slice = unsafe { std::slice::from_raw_parts(buffer.as_ptr() as *const T, n) };
@@ -664,6 +838,15 @@ impl QCudaStorage {
                 | GgmlDType::Q5K
                 | GgmlDType::Q6K
                 | GgmlDType::Q8K
+                | GgmlDType::IQ2_XXS
+                | GgmlDType::IQ2_XS
+                | GgmlDType::IQ3_XXS
+                | GgmlDType::IQ1_S
+                | GgmlDType::IQ4_NL
+                | GgmlDType::IQ3_S
+                | GgmlDType::IQ2_S
+                | GgmlDType::IQ4_XS
+                | GgmlDType::IQ1_M
         );
         if fast_kernel {
             return dequantize_f32(&self.data, self.dtype, elem_count, self.device());
@@ -691,6 +874,19 @@ impl QCudaStorage {
             GgmlDType::Q5K => deq::<crate::quantized::BlockQ5K>(&buffer, block_len, &mut out),
             GgmlDType::Q6K => deq::<crate::quantized::BlockQ6K>(&buffer, block_len, &mut out),
             GgmlDType::Q8K => deq::<crate::quantized::BlockQ8K>(&buffer, block_len, &mut out),
+            GgmlDType::IQ2_XXS => {
+                deq::<crate::quantized::BlockIQ2XXS>(&buffer, block_len, &mut out)
+            }
+            GgmlDType::IQ2_XS => deq::<crate::quantized::BlockIQ2XS>(&buffer, block_len, &mut out),
+            GgmlDType::IQ3_XXS => {
+                deq::<crate::quantized::BlockIQ3XXS>(&buffer, block_len, &mut out)
+            }
+            GgmlDType::IQ1_S => deq::<crate::quantized::BlockIQ1S>(&buffer, block_len, &mut out),
+            GgmlDType::IQ4_NL => deq::<crate::quantized::BlockIQ4NL>(&buffer, block_len, &mut out),
+            GgmlDType::IQ3_S => deq::<crate::quantized::BlockIQ3S>(&buffer, block_len, &mut out),
+            GgmlDType::IQ2_S => deq::<crate::quantized::BlockIQ2S>(&buffer, block_len, &mut out),
+            GgmlDType::IQ4_XS => deq::<crate::quantized::BlockIQ4XS>(&buffer, block_len, &mut out),
+            GgmlDType::IQ1_M => deq::<crate::quantized::BlockIQ1M>(&buffer, block_len, &mut out),
         }
 
         self.device
@@ -702,11 +898,27 @@ impl QCudaStorage {
     }
 
     pub fn quantize(&mut self, src: &CudaStorage) -> Result<()> {
-        // Run the quantization on cpu.
         let src = match &src.slice {
-            crate::cuda_backend::CudaStorageSlice::F32(data) => self.device.clone_dtoh(data)?,
+            crate::cuda_backend::CudaStorageSlice::F32(data) => {
+                // Native GPU quantization kernels avoid a round trip to the
+                // host for the supported dtypes.
+                if self.dtype == GgmlDType::Q4K {
+                    return quantize_q4_k(&data.as_view(), &mut self.data.inner, data.len(), &self.device);
+                }
+                if self.dtype == GgmlDType::Q6K {
+                    return quantize_q6_k(&data.as_view(), &mut self.data.inner, data.len(), &self.device);
+                }
+                if self.dtype == GgmlDType::Q8_0 {
+                    return quantize_q8_0(&data.as_view(), &mut self.data.inner, data.len(), 1, &self.device);
+                }
+                if self.dtype == GgmlDType::Q8_1 {
+                    return quantize_q8_1(&data.as_view(), &mut self.data.inner, data.len(), 1, &self.device);
+                }
+                self.device.clone_dtoh(data)?
+            }
             _ => crate::bail!("only f32 can be quantized"),
         };
+        // Run the quantization on cpu.
         let src_len = src.len();
         let src = crate::Storage::Cpu(crate::CpuStorage::F32(src));
         let mut qcpu_storage = crate::Device::Cpu.qzeros(src_len, self.dtype)?;
@@ -860,6 +1072,23 @@ impl QCudaStorage {
         }
 
         // Fallback
+        // The IQ formats have no native CUDA matmul kernel, so they are
+        // dequantized to f32 and run through the standard matmul path.
+        let is_iq = matches!(
+            self.dtype,
+            GgmlDType::IQ2_XXS
+                | GgmlDType::IQ2_XS
+                | GgmlDType::IQ3_XXS
+                | GgmlDType::IQ1_S
+                | GgmlDType::IQ4_NL
+                | GgmlDType::IQ3_S
+                | GgmlDType::IQ2_S
+                | GgmlDType::IQ4_XS
+                | GgmlDType::IQ1_M
+        );
+        if is_iq {
+            return self.dequantize_matmul(self_shape, storage, layout);
+        }
         let max_bm = if FORCE_DMMV.load(std::sync::atomic::Ordering::Relaxed) {
             1
         } else {
@@ -955,7 +1184,21 @@ impl QCudaStorage {
             crate::bail!("mismatch on matmul dim {self_shape:?} {:?}", layout.shape())
         }
 
-        let out = if FORCE_DMMV.load(std::sync::atomic::Ordering::Relaxed) {
+        // The IQ formats have no native mmq kernel on CUDA, so they are
+        // dequantized to f32 and run through the standard matmul path.
+        let is_iq = matches!(
+            self.dtype,
+            GgmlDType::IQ2_XXS
+                | GgmlDType::IQ2_XS
+                | GgmlDType::IQ3_XXS
+                | GgmlDType::IQ1_S
+                | GgmlDType::IQ4_NL
+                | GgmlDType::IQ3_S
+                | GgmlDType::IQ2_S
+                | GgmlDType::IQ4_XS
+                | GgmlDType::IQ1_M
+        );
+        let out = if FORCE_DMMV.load(std::sync::atomic::Ordering::Relaxed) || is_iq {
             let data_f32 = self.dequantize(n * k)?;
             let rhs_l = crate::Layout::new((k, n).into(), vec![1, k], 0).broadcast_as((b, k, n))?;
             storage.matmul(&data_f32, (b, m, n, k), layout, &rhs_l)?

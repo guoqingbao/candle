@@ -583,6 +583,27 @@ fn sum(device: &Device) -> Result<()> {
             ]]
         );
     }
+
+    let data = &[[1u8, 2, 3], [4, 5, 6]];
+    let tensor = Tensor::new(data, device)?;
+    assert_eq!(tensor.sum_keepdim(1)?.to_vec2::<u8>()?, &[[6], [15]]);
+    let data = &[[1i64, 2, 3], [4, 5, 6]];
+    let tensor = Tensor::new(data, device)?;
+    assert_eq!(tensor.sum_keepdim(1)?.to_vec2::<i64>()?, &[[6], [15]]);
+
+    let mut data = vec![16_777_217u32];
+    data.extend([1u32; 32]);
+    let tensor = Tensor::new(data.as_slice(), device)?;
+    assert_eq!(tensor.sum_keepdim(0)?.to_vec1::<u32>()?, &[16_777_249]);
+    if !device.is_metal() {
+        let mut data = vec![16_777_217f64];
+        data.extend([1f64; 32]);
+        let tensor = Tensor::new(data.as_slice(), device)?;
+        assert_eq!(tensor.sum_keepdim(0)?.to_vec1::<f64>()?, &[16_777_249.]);
+    }
+
+    let empty = Tensor::new(&[[1f32, 2.]; 4], device)?.narrow(1, 0, 0)?;
+    assert_eq!(empty.sum(1)?.to_vec1::<f32>()?, &[0.; 4]);
     Ok(())
 }
 
@@ -1209,6 +1230,33 @@ fn slice_scatter(device: &Device) -> Result<()> {
             [103.0, 104.0, 105.0],
         ]
     );
+
+    // The source is a view whose storage continues past it, which is what
+    // `narrow` yields. Only the two rows the view describes may be written:
+    // sizing the copy from the storage instead lets it run to the end of the
+    // source's buffer and overwrite the rows after the scatter point.
+    let big = Tensor::arange(100f32, 112f32, device)?.reshape((4, 3))?;
+    let src_view = big.narrow(0, 0, 2)?;
+    assert_eq!(
+        t.slice_scatter0(&src_view, 1)?.to_vec2::<f32>()?,
+        &[
+            [0.0, 1.0, 2.0],
+            [100.0, 101.0, 102.0],
+            [103.0, 104.0, 105.0],
+            [9.0, 10.0, 11.0]
+        ]
+    );
+    // Same, with the view starting partway into its storage.
+    let src_view = big.narrow(0, 2, 1)?;
+    assert_eq!(
+        t.slice_scatter0(&src_view, 2)?.to_vec2::<f32>()?,
+        &[
+            [0.0, 1.0, 2.0],
+            [3.0, 4.0, 5.0],
+            [106.0, 107.0, 108.0],
+            [9.0, 10.0, 11.0]
+        ]
+    );
     Ok(())
 }
 
@@ -1309,6 +1357,11 @@ fn scatter(device: &Device) -> Result<()> {
             [1.0, 1.0, 1.0]
         ]
     );
+
+    let init = Tensor::zeros((2, 2), DType::U32, device)?;
+    let src = init.ones_like()?;
+    assert!(init.scatter_set(&init, &src, 0).is_err());
+    assert!(init.scatter_add_set(&init, &src, 0).is_err());
 
     Ok(())
 }
@@ -2231,4 +2284,365 @@ fn allocates_twice_when_transferring_to_same_device() -> Result<()> {
     let id2 = extract(storage2);
     assert_ne!(id1, id2);
     Ok(())
+}
+
+#[cfg(feature = "cuda")]
+mod offload_tests {
+    use candle_core::cpu_backend::CpuStorage;
+
+    use candle_core::{Device, Result, Tensor};
+
+    fn cuda_device() -> Result<Device> {
+        let count = cudarc::driver::safe::CudaContext::device_count()
+            .map_err(candle_core::cuda::CudaError::from)?;
+        if count < 1 {
+            return Err(candle_core::Error::Msg(
+                "no cuda device available".to_string(),
+            ));
+        }
+        Device::new_cuda(0)
+    }
+
+    #[test]
+    fn offload_reload_round_trip_f32() -> Result<()> {
+        let device = cuda_device()?;
+        let data: Vec<f32> = (0..1024).map(|i| i as f32 * 0.5 - 256.0).collect();
+        let t = Tensor::from_vec(data.clone(), (1024,), &device)?;
+        let reloaded = t.offload()?.reload()?;
+        assert_eq!(
+            reloaded.to_vec1::<f32>()?,
+            data,
+            "f32 round trip must be byte-identical"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn offload_reload_round_trip_f16() -> Result<()> {
+        let device = cuda_device()?;
+        let data: Vec<half::f16> = (0..1024).map(|i| half::f16::from_f32(i as f32)).collect();
+        let t = Tensor::from_vec(data.clone(), (1024,), &device)?;
+        let reloaded = t.offload()?.reload()?;
+        assert_eq!(
+            reloaded.to_vec1::<half::f16>()?,
+            data,
+            "f16 round trip must be byte-identical"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn offload_reload_round_trip_bf16() -> Result<()> {
+        let device = cuda_device()?;
+        let data: Vec<half::bf16> = (0..1024).map(|i| half::bf16::from_f32(i as f32)).collect();
+        let t = Tensor::from_vec(data.clone(), (1024,), &device)?;
+        let reloaded = t.offload()?.reload()?;
+        assert_eq!(
+            reloaded.to_vec1::<half::bf16>()?,
+            data,
+            "bf16 round trip must be byte-identical"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn offload_reload_round_trip_u8() -> Result<()> {
+        let device = cuda_device()?;
+        let data: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+        let t = Tensor::from_vec(data.clone(), (1024,), &device)?;
+        let reloaded = t.offload()?.reload()?;
+        assert_eq!(
+            reloaded.to_vec1::<u8>()?,
+            data,
+            "u8 round trip must be byte-identical"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn offload_keeps_metadata_and_placeholder() -> Result<()> {
+        let device = cuda_device()?;
+        let t = Tensor::from_vec((0..64).collect::<Vec<i64>>(), (8, 8), &device)?;
+        let offloaded = t.offload()?;
+        assert_eq!(offloaded.shape(), t.shape());
+        assert_eq!(offloaded.dtype(), t.dtype());
+        match (offloaded.device(), t.device()) {
+            (Device::Cuda(a), Device::Cuda(b)) => assert_eq!(a.id(), b.id()),
+            _ => panic!("expected cuda devices"),
+        }
+        match &*offloaded.storage_and_layout().0 {
+            candle_core::Storage::Cpu(CpuStorage::I64(v)) => assert_eq!(v.len(), 1),
+            _ => panic!("offloaded tensor must hold a one-element cpu placeholder"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn offload_twice_reuses_pinned_buffer() -> Result<()> {
+        let device = cuda_device()?;
+        let t = Tensor::from_vec(
+            (0..64).map(|i| i as f32).collect::<Vec<f32>>(),
+            (64,),
+            &device,
+        )?;
+        let first = t.offload()?;
+        let second = first.offload()?;
+        // The second offload must not copy the data again: it reuses the
+        // pinned buffer and only replaces the placeholder storage.
+        match &*second.storage_and_layout().0 {
+            candle_core::Storage::Cpu(CpuStorage::F32(v)) => assert_eq!(v.len(), 1),
+            _ => panic!("expected cpu placeholder storage"),
+        }
+        let reloaded = second.reload()?;
+        assert_eq!(reloaded.to_vec1::<f32>()?, t.to_vec1::<f32>()?);
+        Ok(())
+    }
+
+    #[test]
+    fn reload_without_offload_panics() {
+        let device = cuda_device().unwrap();
+        let t = Tensor::from_vec(vec![1.0f32, 2.0, 3.0], (3,), &device).unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| t.reload()));
+        assert!(
+            result.is_err(),
+            "reload must panic when the tensor was never offloaded"
+        );
+    }
+
+    #[test]
+    fn offload_cpu_tensor() -> Result<()> {
+        // Initialize the driver: pinned allocation requires it.
+        let _ = cuda_device()?;
+        let cpu = Device::Cpu;
+        let t = Tensor::from_vec(vec![1.0f32, 2.0, 3.0], (3,), &cpu)?;
+        let offloaded = t.offload()?;
+        // A cpu tensor keeps its cpu storage lineage: the placeholder is a
+        // one-element cpu storage of the same dtype.
+        match &*offloaded.storage_and_layout().0 {
+            candle_core::Storage::Cpu(CpuStorage::F32(v)) => assert_eq!(v.len(), 1),
+            _ => panic!("expected cpu placeholder storage"),
+        }
+        Ok(())
+    }
+}
+
+mod copy_tests {
+    use candle_core::{Device, Result, Tensor};
+
+    #[test]
+    fn copy_contiguous_cpu() -> Result<()> {
+        let dst = Tensor::from_vec(vec![0.0f32; 6], (6,), &Device::Cpu)?;
+        let src = Tensor::from_vec(vec![1.0f32, 2.0, 3.0], (3,), &Device::Cpu)?;
+        dst.copy_(&src, 2)?;
+        assert_eq!(dst.to_vec1::<f32>()?, vec![0.0, 0.0, 1.0, 2.0, 3.0, 0.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn copy_strided_source_cpu() -> Result<()> {
+        // The source is a transposed view: strided, not contiguous.
+        let base = Tensor::from_vec(
+            (0..12).map(|i| i as f32).collect::<Vec<f32>>(),
+            (3, 4),
+            &Device::Cpu,
+        )?;
+        let src = base.transpose(0, 1)?;
+        let dst = Tensor::from_vec(vec![0.0f32; 12], (12,), &Device::Cpu)?;
+        dst.copy_(&src, 0)?;
+        let expected: Vec<f32> = (0..4)
+            .flat_map(|r| (0..3).map(move |c| c as f32 * 4.0 + r as f32))
+            .collect();
+        assert_eq!(dst.to_vec1::<f32>()?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn copy_dtype_mismatch_errors() -> Result<()> {
+        let dst = Tensor::from_vec(vec![0u8; 4], (4,), &Device::Cpu)?;
+        let src = Tensor::from_vec(vec![1i64, 2], (2,), &Device::Cpu)?;
+        let err = dst.copy_(&src, 0).unwrap_err();
+        assert!(
+            err.to_string().contains("dtype mismatch in copy_"),
+            "unexpected error: {err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn copy_too_small_dst_errors() -> Result<()> {
+        let dst = Tensor::from_vec(vec![0.0f32; 2], (2,), &Device::Cpu)?;
+        let src = Tensor::from_vec(vec![1.0f32, 2.0, 3.0], (3,), &Device::Cpu)?;
+        let err = dst.copy_(&src, 0).unwrap_err();
+        assert!(
+            err.to_string().contains("smaller"),
+            "unexpected error: {err}"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    mod cuda {
+        use super::*;
+
+        fn device() -> Result<Device> {
+            let count = cudarc::driver::safe::CudaContext::device_count()
+                .map_err(candle_core::cuda::CudaError::from)?;
+            if count < 1 {
+                return Ok(Device::Cpu);
+            }
+            Device::new_cuda(0)
+        }
+
+        #[test]
+        fn copy_cuda_contiguous() -> Result<()> {
+            let device = device()?;
+            if device.is_cpu() {
+                return Ok(());
+            }
+            let dst = Tensor::from_vec(vec![0.0f32; 6], (6,), &device)?;
+            let src = Tensor::from_vec(vec![1.0f32, 2.0, 3.0], (3,), &device)?;
+            dst.copy_(&src, 2)?;
+            assert_eq!(dst.to_vec1::<f32>()?, vec![0.0, 0.0, 1.0, 2.0, 3.0, 0.0]);
+            Ok(())
+        }
+
+        #[test]
+        fn copy_cuda_strided_source() -> Result<()> {
+            let device = device()?;
+            if device.is_cpu() {
+                return Ok(());
+            }
+            let base = Tensor::from_vec(
+                (0..12).map(|i| i as f32).collect::<Vec<f32>>(),
+                (3, 4),
+                &device,
+            )?;
+            let src = base.transpose(0, 1)?;
+            let dst = Tensor::from_vec(vec![0.0f32; 12], (12,), &device)?;
+            dst.copy_(&src, 0)?;
+            let expected: Vec<f32> = (0..4)
+                .flat_map(|r| (0..3).map(move |c| c as f32 * 4.0 + r as f32))
+                .collect();
+            assert_eq!(dst.to_vec1::<f32>()?, expected);
+            Ok(())
+        }
+
+        #[test]
+        fn copy_cross_device_errors() -> Result<()> {
+            let device = device()?;
+            if device.is_cpu() {
+                return Ok(());
+            }
+            let dst = Tensor::from_vec(vec![0.0f32; 4], (4,), &Device::Cpu)?;
+            let src = Tensor::from_vec(vec![1.0f32, 2.0], (2,), &device)?;
+            let err = dst.copy_(&src, 0).unwrap_err();
+            assert!(
+                err.to_string().contains("device mismatch in copy"),
+                "unexpected error: {err}"
+            );
+            Ok(())
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+mod reduce_empty_tests {
+    use candle_core::{Device, Result, Tensor};
+
+    pub fn cuda_device() -> Result<Device> {
+        let count = cudarc::driver::safe::CudaContext::device_count()
+            .map_err(candle_core::cuda::CudaError::from)?;
+        if count < 1 {
+            return Ok(Device::Cpu);
+        }
+        Device::new_cuda(0)
+    }
+
+    #[test]
+    fn sum_all_of_empty_cuda() -> Result<()> {
+        let device = cuda_device()?;
+        if device.is_cpu() {
+            return Ok(());
+        }
+        let t = Tensor::zeros((0, 4), candle_core::DType::F32, &device)?;
+        let sum = t.sum_all()?;
+        assert_eq!(sum.to_scalar::<f32>()?, 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn sum_to_empty_output_cuda() -> Result<()> {
+        let device = cuda_device()?;
+        if device.is_cpu() {
+            return Ok(());
+        }
+        // Reducing the non-empty dim of a (0, 4) tensor yields an empty
+        // output: dst_el == 0 must allocate empty storage, not divide by
+        // zero.
+        let t = Tensor::zeros((0, 4), candle_core::DType::F32, &device)?;
+        let sum = t.sum((1,))?;
+        assert_eq!(sum.dims(), [0]);
+        Ok(())
+    }
+
+    #[test]
+    fn argmax_of_empty_errors_cuda() -> Result<()> {
+        let device = cuda_device()?;
+        if device.is_cpu() {
+            return Ok(());
+        }
+        // min/max/arg* reject empty inputs; the guard now runs before the
+        // per-block division, so this errors instead of panicking.
+        let t = Tensor::zeros((0, 4), candle_core::DType::F32, &device)?;
+        let err = t.argmax(1).unwrap_err();
+        assert!(err.to_string().contains("empty"), "unexpected error: {err}");
+        Ok(())
+    }
+
+    #[test]
+    fn non_empty_sum_still_correct_cuda() -> Result<()> {
+        let device = cuda_device()?;
+        if device.is_cpu() {
+            return Ok(());
+        }
+        let t = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], (4,), &device)?;
+        assert_eq!(t.sum_all()?.to_scalar::<f32>()?, 10.0);
+        Ok(())
+    }
+}
+
+#[cfg(feature = "cuda")]
+mod f16_sum_precision_tests {
+    use super::reduce_empty_tests::cuda_device;
+    use candle_core::{DType, Result, Tensor};
+
+    // A long sum of small f16 values: f16 accumulation drifts, f32
+    // accumulation (the new fast_sum_f16 path) stays accurate. The result is
+    // emitted in f16, so it is checked against the exact f32 reference within
+    // f16 output rounding (~1e-3 relative).
+    #[test]
+    fn f16_long_sum_matches_f32_reference() -> Result<()> {
+        let device = cuda_device()?;
+        if device.is_cpu() {
+            return Ok(());
+        }
+        const N: usize = 65536;
+        // Values in [0, 1/1024): each is exactly representable in f16. The
+        // exact sum (~32736) is within f16 range. Sequential f16
+        // accumulation of these drifts; f32 accumulation does not.
+        let data: Vec<f32> = (0..N).map(|i| (i % 1024) as f32 / 1024.0).collect();
+        let reference: f64 = data.iter().map(|&x| x as f64).sum();
+
+        let t = Tensor::from_vec(data, (N,), &device)?;
+        let t = t.to_dtype(DType::F16)?;
+        let got = t.sum_all()?.to_dtype(DType::F32)?.to_scalar::<f32>()?;
+
+        // Within f16 output rounding of the exact sum.
+        let rel = (got as f64 - reference).abs() / reference;
+        assert!(
+            rel < 2e-3,
+            "f16 long sum (f32-accumulated) diverged from exact reference: got {got}, want {reference}, rel {rel}"
+        );
+        Ok(())
+    }
 }

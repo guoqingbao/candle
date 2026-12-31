@@ -2,7 +2,7 @@ use candle_core::{
     bail,
     quantized::{self, GgmlDType},
     test_device,
-    test_utils::to_vec2_round,
+    test_utils::{assert_tensor_eq, to_vec2_round},
     DType, Device, IndexOp, Module, Result, Tensor, Var,
 };
 use quantized::{k_quants, GgmlType};
@@ -1117,6 +1117,19 @@ fn ggml_reference_matmul_error(dtype: GgmlDType) -> Result<f32> {
 
         // Not from the ggml repo.
         GgmlDType::Q8K => 0.00065,
+        // The IQ formats have no CPU quantizer (from_float is unsupported), so
+        // the ggml matmul reference-error test is not instantiated for them.
+        GgmlDType::IQ2_XXS
+        | GgmlDType::IQ2_XS
+        | GgmlDType::IQ3_XXS
+        | GgmlDType::IQ1_S
+        | GgmlDType::IQ4_NL
+        | GgmlDType::IQ3_S
+        | GgmlDType::IQ2_S
+        | GgmlDType::IQ4_XS
+        | GgmlDType::IQ1_M => {
+            bail!("no ggml matmul reference error for {dtype:?}")
+        }
     };
     Ok(err)
 }
@@ -1276,6 +1289,62 @@ quantized_matmul!(
     quantized_matmul_q8_0_metal,
     GgmlDType::Q8_0
 );
+
+#[test]
+fn quantized_matmul_q4_0_repacked_cpu() -> Result<()> {
+    test_matmul(&Device::Cpu, (1, 4, 4, 256), GgmlDType::Q4_0)
+}
+
+#[test]
+fn quantized_matmul_q8_0_repacked_cpu() -> Result<()> {
+    test_matmul(&Device::Cpu, (1, 4, 4, 256), GgmlDType::Q8_0)
+}
+
+#[test]
+fn quantized_matmul_q6k_repacked_cpu() -> Result<()> {
+    test_matmul(&Device::Cpu, (1, 4, 8, 256), GgmlDType::Q6K)
+}
+
+#[test]
+fn quantized_matmul_q5k_repacked_cpu() -> Result<()> {
+    test_matmul(&Device::Cpu, (1, 4, 8, 256), GgmlDType::Q5K)
+}
+
+#[test]
+fn quantized_matmul_q4k_repacked_cpu() -> Result<()> {
+    test_matmul(&Device::Cpu, (1, 4, 8, 256), GgmlDType::Q4K)
+}
+
+#[test]
+fn quantized_matmul_q4k_repacked_gemv_cpu() -> Result<()> {
+    test_matmul(&Device::Cpu, (1, 1, 8, 256), GgmlDType::Q4K)
+}
+
+#[test]
+fn quantized_matmul_q4_0_repacked_gemv_cpu() -> Result<()> {
+    test_matmul(&Device::Cpu, (1, 1, 4, 256), GgmlDType::Q4_0)
+}
+
+#[test]
+fn quantized_matmul_q5k_repacked_gemv_cpu() -> Result<()> {
+    test_matmul(&Device::Cpu, (1, 1, 8, 256), GgmlDType::Q5K)
+}
+
+#[test]
+fn quantized_matmul_q6k_repacked_gemv_cpu() -> Result<()> {
+    test_matmul(&Device::Cpu, (1, 1, 8, 256), GgmlDType::Q6K)
+}
+
+#[test]
+fn quantized_matmul_q8_0_repacked_gemv_cpu() -> Result<()> {
+    test_matmul(&Device::Cpu, (1, 1, 4, 256), GgmlDType::Q8_0)
+}
+
+#[test]
+fn quantized_matmul_q4k_repack_fallback_cpu() -> Result<()> {
+    test_matmul(&Device::Cpu, (1, 3, 8, 256), GgmlDType::Q4K)
+}
+
 quantized_matmul!(
     quantized_matmul_q8_1_bis,
     quantized_matmul_q8_1_cpu,
@@ -1513,3 +1582,580 @@ test_device!(
     from_data_dequant_matches_canonical_when_caller_passes_cow_owned_cuda,
     from_data_dequant_matches_canonical_when_caller_passes_cow_owned_metal
 );
+
+// Repacked aarch64 kernels must agree with the dequantized reference across the m tiers
+// that select different paths: 1 (gemv), 4/512 (tiled), 3 (per-row gemv), 23 (tiled + gemv tail).
+#[test]
+fn qmatmul_repack_matches_reference_across_m() -> Result<()> {
+    let dev = Device::Cpu;
+    let (k, n) = (512, 256);
+    for dtype in [
+        GgmlDType::Q4K,
+        GgmlDType::Q5K,
+        GgmlDType::Q6K,
+        GgmlDType::Q8_0,
+    ] {
+        let weight = Tensor::rand(-1f32, 1f32, (n, k), &dev)?;
+        let qtensor = quantized::QTensor::quantize(&weight, dtype)?;
+        let wref = qtensor.dequantize(&dev)?;
+        let matmul = quantized::QMatMul::from_qtensor(qtensor)?;
+        for m in [1usize, 3, 4, 8, 23, 512] {
+            let lhs = Tensor::rand(-1f32, 1f32, (m, k), &dev)?;
+            let got = matmul.forward(&lhs)?;
+            let want = lhs.matmul(&wref.t()?)?;
+            let diff = (&got - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;
+            let scale = want.abs()?.max_all()?.to_scalar::<f32>()?.max(1.0);
+            assert!(
+                diff / scale < 5e-2,
+                "{dtype:?} m={m}: rel diff {} too large",
+                diff / scale
+            );
+        }
+    }
+    Ok(())
+}
+
+// Indexed (MoE) gemv must match dequantize + per-pair matmul for stacked expert weights.
+// aarch64 only: x86 has no indexed path yet and falls back to dequantize-and-gather.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn indexed_gemv_matches_reference() -> Result<()> {
+    let dev = Device::Cpu;
+    let (n_experts, n_out, k) = (8usize, 64usize, 512usize);
+    for dtype in [GgmlDType::Q4K, GgmlDType::Q6K, GgmlDType::Q8_0] {
+        let w = Tensor::rand(-1f32, 1f32, (n_experts, n_out, k), &dev)?;
+        let qt = quantized::QTensor::quantize(&w, dtype)?;
+        let wref = qt.dequantize(&dev)?;
+        // 24x4 = 96 pairs exercises the bucketed per-expert matmul path; skewed ids
+        // land some experts with dozens of rows and others with none
+        for (batch, topk, x_t) in [(3usize, 4usize, 1usize), (2, 2, 2), (24, 4, 1)] {
+            let x = Tensor::rand(-1f32, 1f32, (batch, x_t, k), &dev)?;
+            let ids_v: Vec<u32> = (0..batch * topk)
+                .map(|i| ((i * i * 3 + 1) % n_experts) as u32)
+                .collect();
+            let ids = Tensor::from_vec(ids_v.clone(), (batch, topk), &dev)?;
+            let got = qt.indexed_gemv(&x, &ids)?.expect("indexed path supported");
+            for b in 0..batch {
+                for t in 0..topk {
+                    let e = ids_v[b * topk + t] as usize;
+                    let xr = x
+                        .narrow(0, b, 1)?
+                        .narrow(1, t.min(x_t - 1), 1)?
+                        .squeeze(0)?;
+                    let we = wref.narrow(0, e, 1)?.squeeze(0)?;
+                    let want = xr.matmul(&we.t()?)?.squeeze(0)?;
+                    let g = got
+                        .narrow(0, b, 1)?
+                        .narrow(1, t, 1)?
+                        .squeeze(0)?
+                        .squeeze(0)?;
+                    let diff = (&g - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                    let scale = want.abs()?.max_all()?.to_scalar::<f32>()?.max(1.0);
+                    assert!(
+                        diff / scale < 5e-2,
+                        "{dtype:?} b={b} t={t}: rel diff {}",
+                        diff / scale
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bf16_lhs_matmul_matches_f32() -> Result<()> {
+    let dev = Device::Cpu;
+    let (n, k) = (64usize, 512usize);
+    for m in [1usize, 4, 9] {
+        let w = Tensor::rand(-1f32, 1f32, (n, k), &dev)?;
+        let qt = quantized::QTensor::quantize(&w, GgmlDType::Q4K)?;
+        let mm = quantized::QMatMul::from_qtensor(qt)?;
+        let x = Tensor::rand(-1f32, 1f32, (1, m, k), &dev)?;
+        let y32 = mm.forward(&x)?;
+        let ybf = mm
+            .forward(&x.to_dtype(DType::BF16)?)?
+            .to_dtype(DType::F32)?;
+        let diff = (&y32 - &ybf)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        let scale = y32.abs()?.max_all()?.to_scalar::<f32>()?.max(1.0);
+        assert!(diff / scale < 3e-2, "m={m}: rel diff {}", diff / scale);
+    }
+    Ok(())
+}
+
+// The batched CPU matmul must produce exactly the same values as running the input one row at a
+// time: both paths call the same `vec_dot` kernels per output element, only the loop order differs.
+// `n` is kept away from the repacked-kernel shapes (multiples of 4/8/16) so that this exercises the
+// generic `k_quants::matmul` on every architecture, and `CustomOp1` is applied directly so that the
+// float weight types are not dequantized by `QMatMul`.
+#[test]
+fn qmatmul_batched_rows_match_single_row_cpu() -> Result<()> {
+    let dev = Device::Cpu;
+    let (n, k) = (23usize, 512usize);
+    for dtype in [
+        GgmlDType::F32,
+        GgmlDType::F16,
+        GgmlDType::BF16,
+        GgmlDType::Q4_0,
+        GgmlDType::Q4_1,
+        GgmlDType::Q5_0,
+        GgmlDType::Q5_1,
+        GgmlDType::Q8_0,
+        GgmlDType::Q8_1,
+        GgmlDType::Q2K,
+        GgmlDType::Q3K,
+        GgmlDType::Q4K,
+        GgmlDType::Q5K,
+        GgmlDType::Q6K,
+        GgmlDType::Q8K,
+    ] {
+        let w = Tensor::rand(-1f32, 1f32, (n, k), &dev)?;
+        let qtensor = quantized::QTensor::quantize(&w, dtype)?;
+        for m in [2usize, 3, 4, 7, 8, 9, 16, 17, 33, 64] {
+            let lhs = Tensor::rand(-1f32, 1f32, (m, k), &dev)?;
+            let batched = lhs.apply_op1_no_bwd(&qtensor)?.to_vec2::<f32>()?;
+            for (row_idx, batched_row) in batched.iter().enumerate() {
+                let row = lhs.narrow(0, row_idx, 1)?;
+                let single = row.apply_op1_no_bwd(&qtensor)?.to_vec2::<f32>()?;
+                assert_eq!(
+                    batched_row, &single[0],
+                    "{dtype:?} m={m}: row {row_idx} differs from the single-row result"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+// `k_quants::matmul` is a safe fn that writes `dst` through a raw pointer from the pool threads, so
+// an undersized `dst` has to be rejected up front rather than written out of bounds.
+#[test]
+#[should_panic(expected = "dst too small")]
+fn qmatmul_cpu_rejects_undersized_dst() {
+    let (m, k, n) = (2, 32, 4);
+    let lhs = vec![1f32; m * k];
+    let rhs = vec![1f32; k * n];
+    let mut rhs_t = vec![k_quants::BlockQ4_0::zeros(); n * k / 32];
+    k_quants::BlockQ4_0::from_float(&rhs, &mut rhs_t);
+    let mut dst = vec![0f32; n];
+    let _ = k_quants::matmul((m, k, n), &lhs, &rhs_t, &mut dst);
+}
+
+// Timing harness for the CPU quantized matmul prefill path, not a correctness test. Run with:
+// cargo test -p candle-core --release --test quantized_tests -- --ignored --nocapture bench_qmatmul_prefill_cpu
+#[test]
+#[ignore]
+fn bench_qmatmul_prefill_cpu() -> Result<()> {
+    let dev = Device::Cpu;
+    // (dtype, n, k, batch sizes). n = 2040 and n = 8184 are not multiples of 16, which keeps Q4K
+    // and Q8_0 on the generic path on x86 even when the repacked kernels are available; the
+    // 8184 x 8192 weights (38 MB / 71 MB) do not fit in a typical LLC.
+    let cases: [(GgmlDType, usize, usize, &[usize]); 8] = [
+        (GgmlDType::Q4K, 2048, 2048, &[1, 32, 128, 512]),
+        (GgmlDType::Q8_0, 2048, 2048, &[1, 32, 128, 512]),
+        (GgmlDType::Q4K, 2040, 2048, &[1, 32, 128, 512]),
+        (GgmlDType::Q4_0, 2048, 2048, &[1, 32, 128, 512]),
+        (GgmlDType::Q5K, 2048, 2048, &[1, 32, 128, 512]),
+        (GgmlDType::Q2K, 2048, 2048, &[1, 32, 128, 512]),
+        (GgmlDType::Q4K, 8184, 8192, &[1, 32, 128]),
+        (GgmlDType::Q8_0, 8184, 8192, &[1, 32, 128]),
+    ];
+    for (dtype, n, k, ms) in cases {
+        let w = Tensor::rand(-1f32, 1f32, (n, k), &dev)?;
+        let matmul = quantized::QMatMul::from_qtensor(quantized::QTensor::quantize(&w, dtype)?)?;
+        for &m in ms {
+            let lhs = Tensor::rand(-1f32, 1f32, (m, k), &dev)?;
+            for _ in 0..3 {
+                std::hint::black_box(matmul.forward(&lhs)?);
+            }
+            let iters = (4096 / m).clamp(4, 200);
+            let start = std::time::Instant::now();
+            for _ in 0..iters {
+                std::hint::black_box(matmul.forward(&lhs)?);
+            }
+            let secs = start.elapsed().as_secs_f64() / iters as f64;
+            println!(
+                "{dtype:?} n={n} k={k} m={m:>4}: {:>9.3} ms/call {:>9.0} rows/s",
+                secs * 1e3,
+                m as f64 / secs
+            );
+        }
+    }
+    Ok(())
+}
+#[test]
+fn iq4_xs_dequant_exact_values() -> Result<()> {
+    // BlockIQ4XS: d (2B) | scales_h (2B) | scales_l (4B) | qs (128B) = 136 bytes.
+    // Case 1: d=1.0, all scales zero (scale = -32), all quants 0x00
+    // (KVALUES[0] = -127) -> every output is 1.0 * -32 * -127 = 4064.0.
+    let mut bytes = vec![0u8; 136];
+    bytes[0..2].copy_from_slice(&half::f16::from_f32(1.0).to_bits().to_le_bytes()); // f16 1.0
+    let q = GgmlDType::IQ4_XS.from_data(std::borrow::Cow::Borrowed(&bytes));
+    let cpu = q.dequantize(256)?;
+    if let candle_core::CpuStorage::F32(v) = cpu {
+        assert!(v.iter().all(|&x| x == 4064.0), "IQ4_XS zero block");
+    } else {
+        panic!("expected f32 dequant storage");
+    }
+    // Case 2: qs[124] = 0x0F (byte offset 132). qs index 124 = 16*ib+4*il+j
+    // with ib=7, il=3, j=0, so base = 32*7+4*3 = 236. lo=0xF (K[15]=113),
+    // hi=0 (K[0]=-127): ys[236] = -32*113 = -3616.0, ys[252] = -32*-127 =
+    // 4064.0, and every other output stays 4064.0.
+    let mut bytes2 = bytes.clone();
+    bytes2[132] = 0x0F;
+    let q2 = GgmlDType::IQ4_XS.from_data(std::borrow::Cow::Borrowed(&bytes2));
+    let cpu2 = q2.dequantize(256)?;
+    if let candle_core::CpuStorage::F32(v) = cpu2 {
+        assert_eq!(v[236], -3616.0, "IQ4_XS low nibble at base 236");
+        assert_eq!(v[252], 4064.0, "IQ4_XS high nibble at base 252");
+        assert!(
+            v.iter()
+                .enumerate()
+                .all(|(i, &x)| i == 236 || i == 252 || x == 4064.0),
+            "IQ4_XS: only the two nibbles at base 236 differ"
+        );
+    } else {
+        panic!("expected f32 dequant storage");
+    }
+    Ok(())
+}
+
+fn iq4_xs_gpu_dequant(dev: &Device) -> Result<()> {
+    use quantized::QStorage;
+    if !dev.is_cuda() {
+        return Ok(());
+    }
+    // Controlled IQ4_XS block: d=1.0, all scales zero (scale=-32), qs[124]=0x0F.
+    // Byte layout: d(2) | scales_h(2) | scales_l(4) | qs(128) = 136 bytes.
+    let mut bytes = vec![0u8; 136];
+    bytes[0..2].copy_from_slice(&half::f16::from_f32(1.0).to_bits().to_le_bytes());
+    bytes[132] = 0x0F; // qs[124]
+                       // CPU oracle (S5): v[236] = -3616, v[252] = 4064, all else 4064.
+    let cpu = GgmlDType::IQ4_XS.from_data(std::borrow::Cow::Owned(bytes.clone()));
+    let cpu_out = cpu.dequantize(256)?;
+    let gpu_storage = QStorage::from_data(std::borrow::Cow::Owned(bytes), dev, GgmlDType::IQ4_XS)?;
+    let qt = quantized::QTensor::new(gpu_storage, (256,))?;
+    let gpu_out = qt.dequantize(dev)?.to_vec1::<f32>()?;
+    if let candle_core::CpuStorage::F32(cpu_f32) = cpu_out {
+        assert_eq!(
+            gpu_out, cpu_f32,
+            "GPU IQ4_XS dequant must match the CPU oracle exactly"
+        );
+        assert_eq!(cpu_f32[236], -3616.0, "IQ4_XS low nibble at base 236");
+        assert_eq!(cpu_f32[252], 4064.0, "IQ4_XS high nibble at base 252");
+    } else {
+        panic!("expected f32 cpu dequant storage");
+    }
+    Ok(())
+}
+
+test_device!(
+    iq4_xs_gpu_dequant,
+    iq4_xs_gpu_dequant_cpu,
+    iq4_xs_gpu_dequant_cuda,
+    iq4_xs_gpu_dequant_metal
+);
+
+#[test]
+#[cfg(feature = "cuda")]
+fn all_iq_types_dequantize_on_cuda() -> Result<()> {
+    use quantized::QStorage;
+    let dev = test_cuda_device()?;
+    if dev.is_cpu() {
+        return Ok(());
+    }
+    // (dtype, block bytes, elements per block). A zeroed block dequantizes to
+    // finite values for every IQ type; this guards against the CPU-fallback
+    // panic path for the five raw types (regression for the CUDA dequant
+    // routing).
+    let cases: [(GgmlDType, usize, usize); 9] = [
+        (GgmlDType::IQ2_XXS, 66, 256),
+        (GgmlDType::IQ2_XS, 74, 256),
+        (GgmlDType::IQ3_XXS, 98, 256),
+        (GgmlDType::IQ4_XS, 136, 256),
+        (GgmlDType::IQ1_S, 50, 256),
+        (GgmlDType::IQ4_NL, 18, 32),
+        (GgmlDType::IQ3_S, 110, 256),
+        (GgmlDType::IQ2_S, 82, 256),
+        (GgmlDType::IQ1_M, 56, 256),
+    ];
+    for (dtype, block_bytes, elems) in cases {
+        let bytes = vec![0u8; block_bytes * 2]; // two blocks
+        let storage = QStorage::from_data(std::borrow::Cow::Owned(bytes), &dev, dtype)?;
+        let qt = quantized::QTensor::new(storage, (elems * 2,))?;
+        let out = qt.dequantize(&dev)?.to_vec1::<f32>()?;
+        assert!(
+            out.iter().all(|x| x.is_finite()),
+            "{dtype:?} CUDA dequant produced non-finite values"
+        );
+    }
+    Ok(())
+}
+
+fn iq4_xs_matmul(dev: &Device) -> Result<()> {
+    if !dev.is_cuda() {
+        return Ok(());
+    }
+    // Two IQ4_XS blocks (n=2 rows, k=256). d=1.0, scales=0, qs=0 gives a
+    // uniform dequant of 4064.0, except row 1 which uses qs[124]=0x0F.
+    let mut bytes = vec![0u8; 136 * 2];
+    for row in 0..2 {
+        let off = row * 136;
+        bytes[off..off + 2].copy_from_slice(&half::f16::from_f32(1.0).to_bits().to_le_bytes());
+    }
+    bytes[136 + 132] = 0x0F; // row 1, qs[124]
+    let lhs = Tensor::from_vec(vec![0.001f32; 3 * 256], (3, 256), dev)?;
+    let storage = quantized::QStorage::from_data(
+        std::borrow::Cow::Owned(bytes.clone()),
+        dev,
+        GgmlDType::IQ4_XS,
+    )?;
+    let qt = quantized::QTensor::new(storage, (2, 256))?;
+    let res = quantized::QMatMul::from_qtensor(qt)?.forward(&lhs)?;
+
+    // CPU oracle: dequantize the same bytes and run a plain f32 matmul.
+    let cpu_deq = {
+        let q = GgmlDType::IQ4_XS.from_data(std::borrow::Cow::Borrowed(&bytes));
+        let cpu = q.dequantize(512)?;
+        if let candle_core::CpuStorage::F32(v) = cpu {
+            v
+        } else {
+            panic!("expected f32 cpu dequant");
+        }
+    };
+    let w = Tensor::from_slice(&cpu_deq, (2, 256), &Device::Cpu)?;
+    let lhs_cpu = lhs.to_device(&Device::Cpu)?;
+    let want = lhs_cpu.matmul(&w.t()?)?;
+    let got = res.to_device(&Device::Cpu)?;
+    let diff = (&got - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;
+    let scale = want.abs()?.max_all()?.to_scalar::<f32>()?.max(1.0);
+    assert!(
+        diff / scale < 1e-3,
+        "IQ4_XS cuda matmul diverges from cpu oracle: rel {}/{}",
+        diff,
+        scale
+    );
+    Ok(())
+}
+
+test_device!(
+    iq4_xs_matmul,
+    iq4_xs_matmul_cpu,
+    iq4_xs_matmul_cuda,
+    iq4_xs_matmul_metal
+);
+
+#[test]
+fn iq_types_load_and_round_trip() -> Result<()> {
+    let dtypes: [(GgmlDType, usize); 9] = [
+        (GgmlDType::IQ2_XXS, 66),
+        (GgmlDType::IQ2_XS, 74),
+        (GgmlDType::IQ3_XXS, 98),
+        (GgmlDType::IQ1_S, 50),
+        (GgmlDType::IQ4_NL, 18),
+        (GgmlDType::IQ3_S, 110),
+        (GgmlDType::IQ2_S, 82),
+        (GgmlDType::IQ4_XS, 136),
+        (GgmlDType::IQ1_M, 56),
+    ];
+    for (dtype, block_bytes) in dtypes {
+        assert_eq!(dtype.type_size(), block_bytes, "{dtype:?} type_size");
+        let bytes = vec![0u8; block_bytes * 2]; // two blocks
+        let q = dtype.from_data(std::borrow::Cow::Owned(bytes));
+        let elem_count = match dtype {
+            GgmlDType::IQ4_NL => 64,
+            _ => 512,
+        };
+        match dtype {
+            // The four types with CPU dequant must produce exact values.
+            GgmlDType::IQ2_XXS | GgmlDType::IQ2_XS | GgmlDType::IQ3_XXS | GgmlDType::IQ4_XS => {
+                let cpu = q.dequantize(elem_count)?;
+                if let candle_core::CpuStorage::F32(v) = cpu {
+                    assert_eq!(v.len(), elem_count);
+                    assert!(v.iter().all(|x| x.is_finite()));
+                } else {
+                    panic!("expected f32 dequant storage for {dtype:?}");
+                }
+            }
+            // The five raw types are CPU-loadable but not CPU-dequantizable.
+            _ => {
+                assert!(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                        || q.dequantize(elem_count)
+                    ))
+                    .is_err(),
+                    "{dtype:?} must not dequantize on CPU"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "cuda")]
+fn qtensor_cat_rows_cuda() -> Result<()> {
+    use quantized::QTensor;
+    let dev = test_cuda_device()?;
+    if dev.is_cpu() {
+        return Ok(());
+    }
+    let w1 = Tensor::rand(-1.0, 1.0, (4, 256), &dev)?;
+    let w2 = Tensor::rand(-1.0, 1.0, (4, 256), &dev)?;
+    let q1 = QTensor::quantize(&w1, GgmlDType::Q4_0)?;
+    let q2 = QTensor::quantize(&w2, GgmlDType::Q4_0)?;
+    let cat = QTensor::cat_rows(&[&q1, &q2])?;
+    assert_eq!(cat.shape().dims(), [8, 256]);
+    // Concatenating the raw rows must equal stacking the individual dequants.
+    let cat_deq = cat.dequantize(&dev)?;
+    let stacked = Tensor::cat(&[&q1.dequantize(&dev)?, &q2.dequantize(&dev)?], 0)?;
+    assert_tensor_eq(&cat_deq, &stacked)?;
+    // Incompatible shapes must be rejected.
+    let bad = Tensor::rand(-1.0, 1.0, (4, 128), &dev)?;
+    let qb = QTensor::quantize(&bad, GgmlDType::Q4_0)?;
+    assert!(QTensor::cat_rows(&[&q1, &qb]).is_err());
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "cuda")]
+fn qtensor_from_cpu_data_cuda() -> Result<()> {
+    use quantized::QTensor;
+    let dev = test_cuda_device()?;
+    if dev.is_cpu() {
+        return Ok(());
+    }
+    // Quantize on the CPU, upload the raw bytes to CUDA, and confirm the GPU
+    // dequant matches the CPU dequant exactly.
+    let w = Tensor::rand(-1.0, 1.0, (4, 256), &Device::Cpu)?;
+    let q_cpu = QTensor::quantize(&w, GgmlDType::Q4_0)?;
+    let bytes = q_cpu.data()?.into_owned();
+    let q_gpu = QTensor::from_cpu_data(bytes, &dev, GgmlDType::Q4_0, q_cpu.shape())?;
+    let deq_cpu = q_cpu.dequantize(&Device::Cpu)?;
+    let deq_gpu = q_gpu.dequantize(&dev)?;
+    assert_tensor_eq(&deq_gpu, &deq_cpu.to_device(&dev)?)?;
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn test_cuda_device() -> Result<Device> {
+    let count = cudarc::driver::safe::CudaContext::device_count()
+        .map_err(candle_core::cuda::CudaError::from)?;
+    if count < 1 {
+        return Ok(Device::Cpu);
+    }
+    Device::new_cuda(0)
+}
+
+#[test]
+#[cfg(feature = "cuda")]
+fn gpu_quantize_matches_cpu_byte_exact() -> Result<()> {
+    use quantized::QTensor;
+    let dev = test_cuda_device()?;
+    if dev.is_cpu() {
+        return Ok(());
+    }
+    // A fixed input so CPU and GPU quantize the identical f32 values.
+    let values: Vec<f32> = (0..2048).map(|i| (i % 97) as f32 * 0.01 - 0.5).collect();
+    let w_cpu = Tensor::from_vec(values.clone(), (2048,), &Device::Cpu)?;
+    let w_gpu = w_cpu.to_device(&dev)?;
+    for dtype in [GgmlDType::Q4_0, GgmlDType::Q4K, GgmlDType::Q6K, GgmlDType::Q8_0] {
+        let q_cpu = QTensor::quantize(&w_cpu, dtype)?;
+        let q_gpu = QTensor::quantize(&w_gpu, dtype)?;
+        assert_eq!(
+            q_gpu.data()?.into_owned(),
+            q_cpu.data()?.into_owned(),
+            "{dtype:?} GPU quantize must be byte-identical to CPU"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn quantize_owned_matches_quantize() -> Result<()> {
+    use quantized::QTensor;
+    let w = Tensor::rand(-1.0, 1.0, (8, 256), &Device::Cpu)?;
+    let a = QTensor::quantize(&w, GgmlDType::Q4_0)?;
+    let b = QTensor::quantize_owned(w.clone(), GgmlDType::Q4_0)?;
+    assert_eq!(a.data()?.into_owned(), b.data()?.into_owned());
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "cuda")]
+fn supports_native_quantize_reports_devices() -> Result<()> {
+    use quantized::QTensor;
+    // CPU quantizes every dtype in place.
+    assert!(QTensor::supports_native_quantize(&Device::Cpu, GgmlDType::Q4_0));
+    assert!(QTensor::supports_native_quantize(&Device::Cpu, GgmlDType::IQ2_XXS));
+    // CUDA only has native quantize kernels for the K-quants and Q8_0.
+    let cuda = test_cuda_device()?;
+    if !cuda.is_cpu() {
+        assert!(QTensor::supports_native_quantize(&cuda, GgmlDType::Q4K));
+        assert!(QTensor::supports_native_quantize(&cuda, GgmlDType::Q8_0));
+        assert!(!QTensor::supports_native_quantize(&cuda, GgmlDType::Q4_0));
+        assert!(!QTensor::supports_native_quantize(&cuda, GgmlDType::IQ2_XXS));
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "cuda")]
+fn quantize_on_device_cuda_matches_cpu() -> Result<()> {
+    use quantized::QTensor;
+    let dev = test_cuda_device()?;
+    if dev.is_cpu() {
+        return Ok(());
+    }
+    let w = Tensor::rand(-1.0, 1.0, (8, 256), &Device::Cpu)?;
+    let on_dev = QTensor::quantize_on_device(&w, GgmlDType::Q4_0, &dev)?;
+    let cpu = QTensor::quantize(&w, GgmlDType::Q4_0)?;
+    assert_eq!(on_dev.data()?.into_owned(), cpu.data()?.into_owned());
+    assert_eq!(on_dev.device().location(), dev.location());
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "cuda")]
+fn iq_indexed_moe_forward_matches_reference() -> Result<()> {
+    use quantized::QTensor;
+    let dev = test_cuda_device()?;
+    if dev.is_cpu() {
+        return Ok(());
+    }
+    // Two IQ4_XS experts, each (n=2, k=256). Expert e dequantizes every
+    // element to (e+1) * 4064.0 (d=e+1, scale=-32, KVALUES[0]=-127), so the
+    // experts are distinguishable and the reference is exact.
+    const NUM_EXPERTS: usize = 2;
+    const N: usize = 2;
+    const K: usize = 256;
+    const PER_ELEMENT: [f32; 2] = [4064.0, 2.0 * 4064.0];
+    let mut bytes = vec![0u8; NUM_EXPERTS * N * (K / 256) * 136];
+    for e in 0..NUM_EXPERTS {
+        for r in 0..N {
+            for blk in 0..K / 256 {
+                let off = ((e * N + r) * (K / 256) + blk) * 136;
+                bytes[off..off + 2]
+                    .copy_from_slice(&half::f16::from_f32((e + 1) as f32).to_bits().to_le_bytes());
+            }
+        }
+    }
+    let w_q = QTensor::from_cpu_data(bytes, &dev, GgmlDType::IQ4_XS, &candle_core::Shape::from((NUM_EXPERTS, N, K)))?;
+
+    // batch=2, topk=1, ids=[0,1]: task 0 uses expert 0, task 1 uses expert 1.
+    // Each input row is all 0.25, so task t output[j] = 0.25 * K * PER_ELEMENT[t][j].
+    let input = Tensor::from_vec(vec![0.25f32; K * 2], (2, 1, K), &dev)?;
+    let ids = Tensor::from_vec(vec![0u32, 1], (2, 1), &dev)?;
+    let got = w_q.indexed_moe_forward(&input, &ids)?;
+    assert_eq!(got.shape().dims(), [2, 1, N]);
+    let got = got.to_vec3::<f32>()?;
+    // The kernel quantizes the f32 input to Q8_1 internally, so allow a small
+    // relative error against the exact reference.
+    let expected_row: f32 = 0.25 * K as f32;
+    let rel = |a: f32, b: f32| (a - b).abs() / b.max(1.0);
+    assert!(rel(got[0][0][0], expected_row * PER_ELEMENT[0]) < 1e-2, "expert 0: {}", got[0][0][0]);
+    assert!(rel(got[0][0][1], expected_row * PER_ELEMENT[0]) < 1e-2);
+    assert!(rel(got[1][0][0], expected_row * PER_ELEMENT[1]) < 1e-2, "expert 1: {}", got[1][0][0]);
+    assert!(rel(got[1][0][1], expected_row * PER_ELEMENT[1]) < 1e-2);
+    Ok(())
+}

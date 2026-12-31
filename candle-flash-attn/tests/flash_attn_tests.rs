@@ -405,3 +405,142 @@ fn flash_attn_varlen() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn flash_attn_with_kvcache_matches_dense_reference() -> Result<()> {
+    use candle_flash_attn::{flash_attn_with_kvcache, flash_attn_with_kvcache_windowed_softcap};
+    let device = Device::new_cuda(0)?;
+
+    let batch = 1usize;
+    let seqlen_q = 1usize; // decode step
+    let heads = 2usize;
+    let kv_heads = 1usize;
+    let dim = 64usize;
+    let kv_len = 64usize;
+    let page = 32usize;
+    let num_pages = kv_len / page;
+
+    let scale = 1.0 / (dim as f32).sqrt();
+
+    // Dense q/k/v (sequence-first), used both to build the paged pool and as
+    // the reference oracle.
+    let q_data: Vec<f32> = (0..seqlen_q * heads * dim).map(|i| ((i % 13) as f32 - 6.0) / 6.0).collect();
+    let k_data: Vec<f32> = (0..kv_len * kv_heads * dim).map(|i| ((i % 17) as f32 - 8.0) / 8.0).collect();
+    let v_data: Vec<f32> = (0..kv_len * kv_heads * dim).map(|i| ((i % 11) as f32 - 5.0) / 5.0).collect();
+    let q_dense = Tensor::from_vec(q_data, (seqlen_q, heads, dim), &device)?.to_dtype(DType::BF16)?;
+    let k_dense = Tensor::from_vec(k_data, (kv_len, kv_heads, dim), &device)?.to_dtype(DType::BF16)?;
+    let v_dense = Tensor::from_vec(v_data, (kv_len, kv_heads, dim), &device)?.to_dtype(DType::BF16)?;
+
+    // Scatter the dense k/v into a paged pool [num_pages, page, kv_heads, dim].
+    fn to_paged(seq: &Tensor, num_pages: usize, page: usize, kv_heads: usize, dim: usize, device: &Device) -> Result<Tensor> {
+        let data = seq.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        let page_elems = page * kv_heads * dim;
+        let mut pool = vec![0f32; num_pages * page_elems];
+        for p in 0..num_pages {
+            let src = p * page_elems;
+            pool[src..src + page_elems].copy_from_slice(&data[src..src + page_elems]);
+        }
+        Ok(Tensor::from_vec(pool, (num_pages, page, kv_heads, dim), device)?.to_dtype(DType::BF16)?)
+    }
+    let k_paged = to_paged(&k_dense, num_pages, page, kv_heads, dim, &device)?;
+    let v_paged = to_paged(&v_dense, num_pages, page, kv_heads, dim, &device)?;
+
+    // batched query [batch, seqlen_q, heads, dim]; identity block table; full context.
+    let q = q_dense.reshape((batch, seqlen_q, heads, dim))?;
+    let block_table = Tensor::from_vec((0..num_pages as u32).collect::<Vec<u32>>(), (batch, num_pages), &device)?;
+    let context_lens = Tensor::from_vec(vec![kv_len as u32], (batch,), &device)?;
+
+    let got = flash_attn_with_kvcache(&q, &k_paged, &v_paged, &context_lens, &block_table, scale)?;
+    assert_eq!(got.shape(), &shape4(batch, seqlen_q, heads, dim));
+
+    // Dense reference: the single decode query attends over all kv_len keys.
+    let want = fa_decode_reference(&q_dense, &k_dense, &v_dense, scale)?.to_dtype(DType::F32)?;
+    let got = got.reshape((seqlen_q, heads, dim))?;
+    let diff = got.to_dtype(DType::F32)?.sub(&want)?.abs()?.flatten_all()?.max(0)?;
+    let diff = diff.to_vec0::<f32>()?;
+    assert!(diff < 0.125, "kvcache diverged from dense reference: max diff {diff}");
+
+    // The windowed/softcap entry point must agree with the plain one when the
+    // window covers the full context and softcap is None.
+    let got2 = flash_attn_with_kvcache_windowed_softcap(
+        &q, &k_paged, &v_paged, &context_lens, &block_table, scale, None, Some(kv_len), Some(0),
+    )?;
+    let got2 = got2.reshape((seqlen_q, heads, dim))?;
+    let diff2 = got2.to_dtype(DType::F32)?.sub(&want)?.abs()?.flatten_all()?.max(0)?;
+    assert!(diff2.to_vec0::<f32>()? < 0.125, "windowed kvcache diverged: max diff {diff2}");
+    Ok(())
+}
+
+// A long context with a small batch makes the split-KV heuristic pick
+// num_splits > 1, exercising the lse/o accumulator and combine-kernel path.
+#[test]
+fn flash_attn_with_kvcache_long_context_splits() -> Result<()> {
+    use candle_flash_attn::flash_attn_with_kvcache;
+    let device = Device::new_cuda(0)?;
+
+    let batch = 1usize;
+    let seqlen_q = 1usize;
+    let heads = 8usize;
+    let kv_heads = 2usize;
+    let dim = 128usize;
+    let kv_len = 2048usize;
+    let page = 32usize;
+    let num_pages = kv_len / page;
+    let scale = 1.0 / (dim as f32).sqrt();
+
+    let q_data: Vec<f32> = (0..seqlen_q * heads * dim).map(|i| ((i % 29) as f32 - 14.0) / 14.0).collect();
+    let k_data: Vec<f32> = (0..kv_len * kv_heads * dim).map(|i| ((i % 31) as f32 - 15.0) / 15.0).collect();
+    let v_data: Vec<f32> = (0..kv_len * kv_heads * dim).map(|i| ((i % 23) as f32 - 11.0) / 11.0).collect();
+    let q_dense = Tensor::from_vec(q_data, (seqlen_q, heads, dim), &device)?.to_dtype(DType::BF16)?;
+    let k_dense = Tensor::from_vec(k_data, (kv_len, kv_heads, dim), &device)?.to_dtype(DType::BF16)?;
+    let v_dense = Tensor::from_vec(v_data, (kv_len, kv_heads, dim), &device)?.to_dtype(DType::BF16)?;
+
+    fn to_paged(seq: &Tensor, num_pages: usize, page: usize, kv_heads: usize, dim: usize, device: &Device) -> Result<Tensor> {
+        let data = seq.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        let pool = Tensor::from_vec(data, (num_pages, page, kv_heads, dim), device)?.to_dtype(DType::BF16)?;
+        Ok(pool)
+    }
+    let k_paged = to_paged(&k_dense, num_pages, page, kv_heads, dim, &device)?;
+    let v_paged = to_paged(&v_dense, num_pages, page, kv_heads, dim, &device)?;
+
+    let q = q_dense.reshape((batch, seqlen_q, heads, dim))?;
+    let block_table = Tensor::from_vec((0..num_pages as u32).collect::<Vec<u32>>(), (batch, num_pages), &device)?;
+    let context_lens = Tensor::from_vec(vec![kv_len as u32], (batch,), &device)?;
+
+    let got = flash_attn_with_kvcache(&q, &k_paged, &v_paged, &context_lens, &block_table, scale)?;
+    let want = fa_decode_reference(&q_dense, &k_dense, &v_dense, scale)?.to_dtype(DType::F32)?;
+    let got = got.reshape((seqlen_q, heads, dim))?;
+    let diff = got.to_dtype(DType::F32)?.sub(&want)?.abs()?.flatten_all()?.max(0)?;
+    assert!(diff.to_vec0::<f32>()? < 0.125, "split-KV kvcache diverged: max diff {diff}");
+    Ok(())
+}
+
+/// Dense decode attention: q is [1, heads, dim], k/v are [kv_len, kv_heads, dim].
+fn fa_decode_reference(q: &Tensor, k: &Tensor, v: &Tensor, softmax_scale: f32) -> Result<Tensor> {
+    let in_dtype = q.dtype();
+    let q = q.to_dtype(DType::F32)?;
+    let k = k.to_dtype(DType::F32)?;
+    let v = v.to_dtype(DType::F32)?;
+    let (_, n_heads, dim) = q.dims3()?;
+    let (_kv_len, n_kv_heads, _) = k.dims3()?;
+    let groups = n_heads / n_kv_heads;
+    let mut outs = Vec::with_capacity(n_heads);
+    for h in 0..n_heads {
+        let kv = h / groups;
+        let q_h = q.i((0, h, ..))?; // [dim]
+        let k_h = k.i((.., kv, ..))?.contiguous()?; // [kv_len, dim]
+        let v_h = v.i((.., kv, ..))?.contiguous()?; // [kv_len, dim]
+        let scores = (q_h
+            .reshape((1, dim))?
+            .matmul(&k_h.t()?)?
+            * (softmax_scale as f64))?; // [1, kv_len]
+        let att = candle_nn::ops::softmax(&scores, D::Minus1)?; // [1, kv_len]
+        outs.push(att.matmul(&v_h)?); // [1, dim]
+    }
+    let out = Tensor::stack(&outs, 1)?; // [1, n_heads, dim]
+    Ok(out.to_dtype(in_dtype)?)
+}
+
+fn shape4(a: usize, b: usize, c: usize, d: usize) -> candle::Shape {
+    candle::Shape::from((a, b, c, d))
+}

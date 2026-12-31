@@ -8,6 +8,15 @@ use crate::Result;
 use byteorder::{ByteOrder, LittleEndian};
 use half::{bf16, f16, slice::HalfFloatSliceExt};
 
+#[cfg(target_arch = "aarch64")]
+use super::repack::BlockQ4Kx8;
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn has_avx2_fma() -> bool {
+    let features = crate::cpu::features::get();
+    features.avx2 && features.fma
+}
+
 // Default to QK_K 256 rather than 64.
 pub const QK_K: usize = 256;
 pub const K_SCALE_SIZE: usize = 12;
@@ -189,27 +198,6 @@ pub struct BlockQ8K {
 }
 const _: () = assert!(4 + QK_K + QK_K / 16 * 2 == std::mem::size_of::<BlockQ8K>());
 
-/// 8 Q4K blocks packed in interleaved format facilitating 8-column GEMV.
-/// Currently only compiled on AArch64 (with dotprod enabled).
-#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
-#[derive(
-    Clone,
-    Copy,
-    zerocopy::FromBytes,
-    zerocopy::IntoBytes,
-    zerocopy::KnownLayout,
-    zerocopy::Immutable,
-)]
-#[repr(C)]
-pub(crate) struct BlockQ4Kx8 {
-    pub(crate) d: [f16; 8],
-    pub(crate) dmin: [f16; 8],
-    pub(crate) scales: [u8; 96],
-    pub(crate) qs: [u8; 1024],
-}
-#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
-const _: () = assert!(std::mem::size_of::<BlockQ4Kx8>() == 1152);
-
 impl GgmlType for BlockQ4_0 {
     const DTYPE: GgmlDType = GgmlDType::Q4_0;
     const BLCK_SIZE: usize = QK4_0;
@@ -279,8 +267,10 @@ impl GgmlType for BlockQ4_0 {
     // https://github.com/ggerganov/llama.cpp/blob/b5ffb2849d23afe73647f68eec7b68187af09be6/ggml.c#L2361C10-L2361C122
     #[allow(unreachable_code)]
     fn vec_dot(n: usize, xs: &[Self], ys: &[Self::VecDotType]) -> f32 {
-        #[cfg(target_feature = "avx2")]
-        return super::avx::vec_dot_q4_0_q8_0(n, xs, ys);
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if has_avx2_fma() {
+            return unsafe { super::avx::vec_dot_q4_0_q8_0(n, xs, ys) };
+        }
 
         #[cfg(target_feature = "neon")]
         return super::neon::vec_dot_q4_0_q8_0(n, xs, ys);
@@ -656,40 +646,49 @@ impl GgmlType for BlockQ8_0 {
     }
 
     fn from_float(xs: &[f32], ys: &mut [Self]) {
-        // quantize_row_q8_0
-        let k = xs.len();
-        debug_assert!(
-            k.is_multiple_of(Self::BLCK_SIZE),
-            "{k} is not divisible by {}",
-            Self::BLCK_SIZE
-        );
-        debug_assert_eq!(
-            ys.len(),
-            k / Self::BLCK_SIZE,
-            "size mismatch {} {} {}",
-            xs.len(),
-            ys.len(),
-            Self::BLCK_SIZE
-        );
-        for (i, ys) in ys.iter_mut().enumerate() {
-            let mut amax = 0f32;
-            let xs = &xs[i * Self::BLCK_SIZE..(i + 1) * Self::BLCK_SIZE];
-            for &x in xs.iter() {
-                amax = amax.max(x.abs())
-            }
-            let d = amax / ((1 << 7) - 1) as f32;
-            let id = if d != 0f32 { 1. / d } else { 0. };
-            ys.d = f16::from_f32(d);
-            for (y, &x) in ys.qs.iter_mut().zip(xs.iter()) {
-                *y = f32::round(x * id) as i8
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            super::neon::quantize_q8_0(xs, ys);
+        }
+
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        {
+            let k = xs.len();
+            debug_assert!(
+                k.is_multiple_of(Self::BLCK_SIZE),
+                "{k} is not divisible by {}",
+                Self::BLCK_SIZE
+            );
+            debug_assert_eq!(
+                ys.len(),
+                k / Self::BLCK_SIZE,
+                "size mismatch {} {} {}",
+                xs.len(),
+                ys.len(),
+                Self::BLCK_SIZE
+            );
+            for (i, ys) in ys.iter_mut().enumerate() {
+                let mut amax = 0f32;
+                let xs = &xs[i * Self::BLCK_SIZE..(i + 1) * Self::BLCK_SIZE];
+                for &x in xs.iter() {
+                    amax = amax.max(x.abs())
+                }
+                let d = amax / ((1 << 7) - 1) as f32;
+                let id = if d != 0f32 { 1. / d } else { 0. };
+                ys.d = f16::from_f32(d);
+                for (y, &x) in ys.qs.iter_mut().zip(xs.iter()) {
+                    *y = f32::round(x * id) as i8
+                }
             }
         }
     }
 
     #[allow(unreachable_code)]
     fn vec_dot(n: usize, xs: &[Self], ys: &[Self::VecDotType]) -> f32 {
-        #[cfg(target_feature = "avx2")]
-        return super::avx::vec_dot_q8_0_q8_0(n, xs, ys);
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if has_avx2_fma() {
+            return unsafe { super::avx::vec_dot_q8_0_q8_0(n, xs, ys) };
+        }
 
         #[cfg(target_feature = "neon")]
         return super::neon::vec_dot_q8_0_q8_0(n, xs, ys);
@@ -824,8 +823,10 @@ impl GgmlType for BlockQ2K {
 
     #[allow(unreachable_code)]
     fn vec_dot(n: usize, xs: &[Self], ys: &[Self::VecDotType]) -> f32 {
-        #[cfg(target_feature = "avx2")]
-        return super::avx::vec_dot_q2k_q8k(n, xs, ys);
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if has_avx2_fma() {
+            return unsafe { super::avx::vec_dot_q2k_q8k(n, xs, ys) };
+        }
 
         #[cfg(target_feature = "neon")]
         return super::neon::vec_dot_q2k_q8k(n, xs, ys);
@@ -911,9 +912,7 @@ impl GgmlType for BlockQ2K {
                 }
                 block.d = f16::from_f32(max_scale / Q4SCALE);
             } else {
-                for j in 0..QK_K / 16 {
-                    block.scales[j] = 0;
-                }
+                block.scales[..QK_K / 16].fill(0);
                 block.d = f16::from_f32(0.0);
             }
 
@@ -1060,8 +1059,10 @@ impl GgmlType for BlockQ3K {
 
     #[allow(unreachable_code)]
     fn vec_dot(n: usize, xs: &[Self], ys: &[Self::VecDotType]) -> f32 {
-        #[cfg(target_feature = "avx2")]
-        return super::avx::vec_dot_q3k_q8k(n, xs, ys);
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if has_avx2_fma() {
+            return unsafe { super::avx::vec_dot_q3k_q8k(n, xs, ys) };
+        }
 
         #[cfg(target_feature = "neon")]
         return super::neon::vec_dot_q3k_q8k(n, xs, ys);
@@ -1439,8 +1440,10 @@ impl GgmlType for BlockQ4K {
 
     #[allow(unreachable_code)]
     fn vec_dot(n: usize, xs: &[Self], ys: &[Self::VecDotType]) -> f32 {
-        #[cfg(target_feature = "avx2")]
-        return super::avx::vec_dot_q4k_q8k(n, xs, ys);
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if has_avx2_fma() {
+            return unsafe { super::avx::vec_dot_q4k_q8k(n, xs, ys) };
+        }
 
         #[cfg(target_feature = "neon")]
         return super::neon::vec_dot_q4k_q8k(n, xs, ys);
@@ -1715,8 +1718,10 @@ impl GgmlType for BlockQ5K {
 
     #[allow(unreachable_code)]
     fn vec_dot(n: usize, xs: &[Self], ys: &[Self::VecDotType]) -> f32 {
-        #[cfg(target_feature = "avx2")]
-        return super::avx::vec_dot_q5k_q8k(n, xs, ys);
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if has_avx2_fma() {
+            return unsafe { super::avx::vec_dot_q5k_q8k(n, xs, ys) };
+        }
 
         #[cfg(target_feature = "neon")]
         return super::neon::vec_dot_q5k_q8k(n, xs, ys);
@@ -2018,8 +2023,10 @@ impl GgmlType for BlockQ6K {
 
     #[allow(unreachable_code)]
     fn vec_dot(n: usize, xs: &[Self], ys: &[Self::VecDotType]) -> f32 {
-        #[cfg(target_feature = "avx2")]
-        return super::avx::vec_dot_q6k_q8k(n, xs, ys);
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if has_avx2_fma() {
+            return unsafe { super::avx::vec_dot_q6k_q8k(n, xs, ys) };
+        }
 
         #[cfg(target_feature = "neon")]
         return super::neon::vec_dot_q6k_q8k(n, xs, ys);
@@ -2039,6 +2046,19 @@ impl GgmlType for BlockQ6K {
         xs3: &[Self],
         ys: &[Self::VecDotType],
     ) -> (f32, f32, f32, f32) {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if has_avx2_fma() {
+            // Check the runtime feature set once for the whole output quad.
+            return unsafe {
+                (
+                    super::avx::vec_dot_q6k_q8k(n, xs0, ys),
+                    super::avx::vec_dot_q6k_q8k(n, xs1, ys),
+                    super::avx::vec_dot_q6k_q8k(n, xs2, ys),
+                    super::avx::vec_dot_q6k_q8k(n, xs3, ys),
+                )
+            };
+        }
+
         #[cfg(target_feature = "neon")]
         return super::neon::vec_dot_4_q6k_q8k(n, xs0, xs1, xs2, xs3, ys);
 
@@ -2300,8 +2320,10 @@ impl GgmlType for BlockQ8K {
 
     #[allow(unreachable_code)]
     fn vec_dot(n: usize, xs: &[Self], ys: &[Self::VecDotType]) -> f32 {
-        #[cfg(target_feature = "avx2")]
-        return super::avx::vec_dot_q8k_q8k(n, xs, ys);
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if has_avx2_fma() {
+            return unsafe { super::avx::vec_dot_q8k_q8k(n, xs, ys) };
+        }
 
         #[cfg(target_feature = "neon")]
         return super::neon::vec_dot_q8k_q8k(n, xs, ys);
@@ -2353,7 +2375,8 @@ impl GgmlType for BlockQ8K {
             }
             if amax == 0f32 {
                 y.d = 0f32;
-                y.qs.fill(0)
+                y.qs.fill(0);
+                y.bsums.fill(0)
             } else {
                 let iscale = -127f32 / max;
                 for (j, q) in y.qs.iter_mut().enumerate() {
@@ -2386,6 +2409,12 @@ impl GgmlType for BlockQ8K {
     }
 }
 
+/// Number of lhs rows processed against each weight column quad before moving on to the next
+/// quad in the generic (non-repacked) CPU matmul. With `m > 1` the quantized lhs tile stays in
+/// cache while the rhs quad is streamed through once per tile instead of once per lhs row. This
+/// matches the 16-row src1 blocking of `ggml_compute_forward_mul_mat`.
+const MATMUL_ROW_TILE: usize = 16;
+
 // https://github.com/ggml-org/llama.cpp/blob/aa3ee0eb0b80efca126cedf9bcb4fb5864b46ce3/ggml/src/ggml-cpu/ggml-cpu.c#L1205
 pub fn matmul<T: GgmlType>(
     (m, k, n): (usize, usize, usize),
@@ -2398,11 +2427,19 @@ pub fn matmul<T: GgmlType>(
         T::VecDotType::BLCK_SIZE,
         "Mismatched block sizes"
     );
-    debug_assert_eq!(
+    // Real asserts rather than debug ones: the workers below write `dst` through a raw pointer,
+    // so an undersized `dst` would otherwise be written out of bounds instead of panicking.
+    assert_eq!(
         m * k,
         lhs.len(),
         "unexpected lhs length {} ({m},{k},{n})",
         lhs.len()
+    );
+    assert!(
+        dst.len() >= m * n,
+        "dst too small: {} < {}",
+        dst.len(),
+        m * n
     );
     let k_in_blocks = k.div_ceil(T::BLCK_SIZE);
 
@@ -2445,152 +2482,104 @@ pub fn matmul<T: GgmlType>(
         let quads_total = n_quad / 4;
         let n_tail = n - n_quad; // 0..=3
         let pool = crate::utils::barrier_pool();
-        // Workers 0..n_workers + calling thread as worker n_workers.
-        let n_total = pool.n_workers() + 1;
-        let quads_per_thread = quads_total.div_ceil(n_total);
         let lhs_b: &[T::VecDotType] = lhs_b;
+        let dst_ptr = dst.as_mut_ptr() as usize;
+        let lhs_row = |row_idx: usize| &lhs_b[row_idx * k_in_blocks..(row_idx + 1) * k_in_blocks];
 
-        for row_idx in 0..m {
-            let lhs_row = &lhs_b[row_idx * k_in_blocks..(row_idx + 1) * k_in_blocks];
-            let dst_row = &mut dst[row_idx * n..(row_idx + 1) * n];
-            let (main, tail) = dst_row.split_at_mut(n_quad);
-            let main_ptr = main.as_mut_ptr() as usize;
-
-            pool.execute(|tid| {
-                let start = tid * quads_per_thread;
-                if start >= quads_total {
-                    return;
-                }
-                let end = quads_total.min((tid + 1) * quads_per_thread);
-                let main_ptr = main_ptr as *mut f32;
-                for quad_idx in start..end {
-                    let col = quad_idx * 4;
-                    let (d0, d1, d2, d3) = T::vec_dot_4(
-                        k,
-                        &rhs_t[col * k_in_blocks..(col + 1) * k_in_blocks],
-                        &rhs_t[(col + 1) * k_in_blocks..(col + 2) * k_in_blocks],
-                        &rhs_t[(col + 2) * k_in_blocks..(col + 3) * k_in_blocks],
-                        &rhs_t[(col + 3) * k_in_blocks..(col + 4) * k_in_blocks],
-                        lhs_row,
-                    );
-                    unsafe {
-                        let base = main_ptr.add(quad_idx * 4);
-                        *base = d0;
-                        *base.add(1) = d1;
-                        *base.add(2) = d2;
-                        *base.add(3) = d3;
-                    }
-                }
-            });
+        // Four dot products of one lhs row against the column quad starting at `col`.
+        // SAFETY (for the raw dst writes below): every (row, column) of dst is written by exactly
+        // one work item, so concurrent workers never touch the same element.
+        let dot_quad = |row_idx: usize, col: usize| {
+            let (d0, d1, d2, d3) = T::vec_dot_4(
+                k,
+                &rhs_t[col * k_in_blocks..(col + 1) * k_in_blocks],
+                &rhs_t[(col + 1) * k_in_blocks..(col + 2) * k_in_blocks],
+                &rhs_t[(col + 2) * k_in_blocks..(col + 3) * k_in_blocks],
+                &rhs_t[(col + 3) * k_in_blocks..(col + 4) * k_in_blocks],
+                lhs_row(row_idx),
+            );
+            unsafe {
+                let base = (dst_ptr as *mut f32).add(row_idx * n + col);
+                *base = d0;
+                *base.add(1) = d1;
+                *base.add(2) = d2;
+                *base.add(3) = d3;
+            }
+        };
+        // The 0..=3 columns left over after the quads.
+        let dot_tail = |row_idx: usize| {
+            let dst_row = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (dst_ptr as *mut f32).add(row_idx * n + n_quad),
+                    n_tail,
+                )
+            };
             if n_tail >= 2 {
                 let col = n_quad;
                 let (d0, d1) = T::vec_dot_2(
                     k,
                     &rhs_t[col * k_in_blocks..(col + 1) * k_in_blocks],
                     &rhs_t[(col + 1) * k_in_blocks..(col + 2) * k_in_blocks],
-                    lhs_row,
+                    lhs_row(row_idx),
                 );
-                tail[0] = d0;
-                tail[1] = d1;
+                dst_row[0] = d0;
+                dst_row[1] = d1;
             }
             if n_tail & 1 == 1 {
                 let col = n - 1;
-                tail[n_tail - 1] = T::vec_dot(
+                dst_row[n_tail - 1] = T::vec_dot(
                     k,
                     &rhs_t[col * k_in_blocks..(col + 1) * k_in_blocks],
-                    lhs_row,
+                    lhs_row(row_idx),
                 );
             }
+        };
+
+        if m == 1 {
+            // Decode: a single row, the column quads are split across the pool.
+            let dot_range = |range: std::ops::Range<usize>| {
+                for quad_idx in range {
+                    dot_quad(0, quad_idx * 4)
+                }
+            };
+            if cfg!(target_arch = "x86_64") && T::DTYPE == GgmlDType::Q6K {
+                // Compact Q6K GEMV has equal-sized dot products; static ranges
+                // avoid the shared cursor overhead on this short decode path.
+                pool.execute_static(quads_total, dot_range);
+            } else {
+                pool.execute_chunked(quads_total, dot_range);
+            }
+            dot_tail(0);
+            return Ok(());
+        }
+
+        // Prefill: the work items are (row tile, column quad) pairs, row tile major, so that a
+        // worker walking a range of items keeps one tile of quantized lhs rows hot in L1 and
+        // reads each weight quad once per tile instead of once per row.
+        let row_tiles = m.div_ceil(MATMUL_ROW_TILE);
+        pool.execute_chunked(row_tiles * quads_total, |range| {
+            for item in range {
+                let row_start = (item / quads_total) * MATMUL_ROW_TILE;
+                let row_end = m.min(row_start + MATMUL_ROW_TILE);
+                let col = (item % quads_total) * 4;
+                for row_idx in row_start..row_end {
+                    dot_quad(row_idx, col)
+                }
+            }
+        });
+        if n_tail > 0 {
+            pool.execute_chunked(m, |rows| {
+                for row_idx in rows {
+                    dot_tail(row_idx)
+                }
+            });
         }
         Ok(())
     })
 }
 
-/// Pack Q4K blocks into the 8-column interleaved format for 8 x GEMV
-#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
-pub(crate) fn pack_to_q4kx8(blocks: &[BlockQ4K], n: usize) -> Vec<BlockQ4Kx8> {
-    debug_assert!(n.is_multiple_of(8));
-    debug_assert_eq!(blocks.len() % n, 0);
-    let k_blocks = blocks.len() / n;
-    let n_groups = n / 8;
-    let count = n_groups * k_blocks;
-    let mut packed: Vec<BlockQ4Kx8> = Vec::with_capacity(count);
-    for g in 0..n_groups {
-        for b in 0..k_blocks {
-            let mut p = BlockQ4Kx8 {
-                d: [f16::ZERO; 8],
-                dmin: [f16::ZERO; 8],
-                scales: [0; 96],
-                qs: [0; 1024],
-            };
-
-            let src: [&BlockQ4K; 8] = std::array::from_fn(|i| &blocks[(g * 8 + i) * k_blocks + b]);
-            for (i, s) in src.iter().enumerate() {
-                p.d[i] = s.d;
-                p.dmin[i] = s.dmin;
-            }
-            // Interleave nibbles 8 bytes at a time.
-            for i in 0..128usize {
-                let col = i % 8;
-                let off = (i / 8) * 8;
-                p.qs[i * 8..i * 8 + 8].copy_from_slice(&src[col].qs[off..off + 8]);
-            }
-            // First 48 bytes of scales: lo-nibble scales[0..3] and mins[0..3] for all 8 cols.
-            for i in 0..4usize {
-                let mut s = [0u8; 8];
-                let mut m = [0u8; 8];
-                for j in 0..8 {
-                    s[j] = src[j].scales[i] & 63;
-                    m[j] = src[j].scales[i + 4] & 63;
-                }
-                let b12 = i * 12;
-                p.scales[b12] = (s[0] & 63) + ((s[4] & 48) << 2);
-                p.scales[b12 + 1] = (s[1] & 63) + ((s[5] & 48) << 2);
-                p.scales[b12 + 2] = (s[2] & 63) + ((s[6] & 48) << 2);
-                p.scales[b12 + 3] = (s[3] & 63) + ((s[7] & 48) << 2);
-                p.scales[b12 + 4] = (m[0] & 63) + ((m[4] & 48) << 2);
-                p.scales[b12 + 5] = (m[1] & 63) + ((m[5] & 48) << 2);
-                p.scales[b12 + 6] = (m[2] & 63) + ((m[6] & 48) << 2);
-                p.scales[b12 + 7] = (m[3] & 63) + ((m[7] & 48) << 2);
-                p.scales[b12 + 8] = (s[4] & 15) + ((m[4] & 15) << 4);
-                p.scales[b12 + 9] = (s[5] & 15) + ((m[5] & 15) << 4);
-                p.scales[b12 + 10] = (s[6] & 15) + ((m[6] & 15) << 4);
-                p.scales[b12 + 11] = (s[7] & 15) + ((m[7] & 15) << 4);
-            }
-            // Last 48 bytes of scales: hi-nibble scales[4..7] and mins[4..7] for all 8 cols.
-            for i in 0..4usize {
-                let mut s = [0u8; 8];
-                let mut m = [0u8; 8];
-                for j in 0..8 {
-                    s[j] = ((src[j].scales[i] & 192) >> 2) | (src[j].scales[i + 8] & 15);
-                    m[j] =
-                        ((src[j].scales[i + 4] & 192) >> 2) | ((src[j].scales[i + 8] & 240) >> 4);
-                }
-                let b12 = i * 12 + 48;
-                p.scales[b12] = (s[0] & 63) + ((s[4] & 48) << 2);
-                p.scales[b12 + 1] = (s[1] & 63) + ((s[5] & 48) << 2);
-                p.scales[b12 + 2] = (s[2] & 63) + ((s[6] & 48) << 2);
-                p.scales[b12 + 3] = (s[3] & 63) + ((s[7] & 48) << 2);
-                p.scales[b12 + 4] = (m[0] & 63) + ((m[4] & 48) << 2);
-                p.scales[b12 + 5] = (m[1] & 63) + ((m[5] & 48) << 2);
-                p.scales[b12 + 6] = (m[2] & 63) + ((m[6] & 48) << 2);
-                p.scales[b12 + 7] = (m[3] & 63) + ((m[7] & 48) << 2);
-                p.scales[b12 + 8] = (s[4] & 15) + ((m[4] & 15) << 4);
-                p.scales[b12 + 9] = (s[5] & 15) + ((m[5] & 15) << 4);
-                p.scales[b12 + 10] = (s[6] & 15) + ((m[6] & 15) << 4);
-                p.scales[b12 + 11] = (s[7] & 15) + ((m[7] & 15) << 4);
-            }
-
-            packed.push(p);
-        }
-    }
-    packed
-}
-
-/// Q4K matmul with 8-column `BlockQ4Kx8` interleaved layout.
-///
-/// Currently only enabled on AArch64 (with dotprod enabled).
-#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
 pub(crate) fn matmul_q4k_x8(
     (m, k, n): (usize, usize, usize),
     lhs: &[f32],
@@ -2625,28 +2614,47 @@ pub(crate) fn matmul_q4k_x8(
         }
 
         let pool = crate::utils::barrier_pool();
-        let n_total = pool.n_workers() + 1;
-        let groups_per_thread = n_groups.div_ceil(n_total);
         let lhs_b: &[BlockQ8K] = lhs_b;
         let repacked_ptr = repacked.as_ptr() as usize;
         let x8_block_bytes = std::mem::size_of::<BlockQ4Kx8>();
+
+        // equal-sized gemv units: a static split skips the shared cursor, which costs
+        // several us per small decode matmul
+        if m == 1 {
+            let lhs_row_ptr = lhs_b.as_ptr() as usize;
+            let dst_row_ptr = dst.as_mut_ptr() as usize;
+            pool.execute_static(n_groups, |range| {
+                let lhs_row: &[BlockQ8K] = unsafe {
+                    std::slice::from_raw_parts(lhs_row_ptr as *const BlockQ8K, k_in_blocks)
+                };
+                let dst_ptr = dst_row_ptr as *mut f32;
+                for g in range {
+                    let xs = unsafe {
+                        std::slice::from_raw_parts(
+                            (repacked_ptr + g * k_in_blocks * x8_block_bytes) as *const BlockQ4Kx8,
+                            k_in_blocks,
+                        )
+                    };
+                    let results = vec_dot_8_q4k_q8k(k, xs, lhs_row);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(results.as_ptr(), dst_ptr.add(g * 8), 8);
+                    }
+                }
+            });
+            return Ok(());
+        }
 
         for row_idx in 0..m {
             let lhs_row = &lhs_b[row_idx * k_in_blocks..(row_idx + 1) * k_in_blocks];
             let lhs_row_ptr = lhs_row.as_ptr() as usize;
             let dst_row_ptr = dst[row_idx * n..(row_idx + 1) * n].as_mut_ptr() as usize;
 
-            pool.execute(|tid| {
-                let start = tid * groups_per_thread;
-                if start >= n_groups {
-                    return;
-                }
-                let end = n_groups.min((tid + 1) * groups_per_thread);
+            pool.execute_static(n_groups, |range| {
                 let lhs_row: &[BlockQ8K] = unsafe {
                     std::slice::from_raw_parts(lhs_row_ptr as *const BlockQ8K, k_in_blocks)
                 };
                 let dst_ptr = dst_row_ptr as *mut f32;
-                for g in start..end {
+                for g in range {
                     let xs = unsafe {
                         std::slice::from_raw_parts(
                             (repacked_ptr + g * k_in_blocks * x8_block_bytes) as *const BlockQ4Kx8,
@@ -2835,6 +2843,1192 @@ impl GgmlType for bf16 {
     }
 }
 
+// IQ (integer-quantized) GGUF formats.
+// Ported from guoqingbao/candle-main; the dequantization math and lookup
+// tables match llama.cpp's ggml dequantize_row_* implementations.
+#[derive(Debug, Clone, PartialEq)]
+#[repr(C)]
+pub struct BlockIQ2XXS {
+    pub(crate) d: f16,
+    pub(crate) qs: [u16; QK_K / 8],
+}
+const _: () = assert!(2 + QK_K / 8 * 2 == std::mem::size_of::<BlockIQ2XXS>());
+
+#[derive(Debug, Clone, PartialEq)]
+#[repr(C)]
+pub struct BlockIQ2XS {
+    pub(crate) d: f16,
+    pub(crate) qs: [u16; QK_K / 8],
+    pub(crate) scales: [u8; QK_K / 32],
+}
+const _: () = assert!(2 + QK_K / 8 * 2 + QK_K / 32 == std::mem::size_of::<BlockIQ2XS>());
+
+#[derive(Debug, Clone, PartialEq)]
+#[repr(C)]
+pub struct BlockIQ3XXS {
+    pub(crate) d: f16,
+    pub(crate) qs: [u8; 3 * QK_K / 8],
+}
+const _: () = assert!(2 + 3 * QK_K / 8 == std::mem::size_of::<BlockIQ3XXS>());
+
+#[derive(Debug, Clone, PartialEq)]
+#[repr(C)]
+pub struct BlockIQ4XS {
+    pub(crate) d: f16,
+    pub(crate) scales_h: u16,
+    pub(crate) scales_l: [u8; QK_K / 64],
+    pub(crate) qs: [u8; QK_K / 2],
+}
+const _: () = assert!(2 + 2 + QK_K / 64 + QK_K / 2 == std::mem::size_of::<BlockIQ4XS>());
+
+// The newer IQ formats are kept as native raw blocks. CUDA has dedicated
+// dequantization/GEMM support for them; the CPU quantizer intentionally does
+// not synthesize these formats.
+#[derive(Debug, Clone, PartialEq)]
+#[repr(C)]
+pub struct BlockIQ1S {
+    pub(crate) d: f16,
+    pub(crate) qs: [u8; QK_K / 8],
+    pub(crate) qh: [u16; QK_K / 32],
+}
+const _: () = assert!(2 + QK_K / 8 + QK_K / 32 * 2 == std::mem::size_of::<BlockIQ1S>());
+
+#[derive(Debug, Clone, PartialEq)]
+#[repr(C)]
+pub struct BlockIQ3S {
+    pub(crate) d: f16,
+    pub(crate) qs: [u8; QK_K / 4],
+    pub(crate) qh: [u8; QK_K / 32],
+    pub(crate) signs: [u8; QK_K / 8],
+    pub(crate) scales: [u8; QK_K / 64],
+}
+const _: () =
+    assert!(2 + QK_K / 4 + QK_K / 32 + QK_K / 8 + QK_K / 64 == std::mem::size_of::<BlockIQ3S>());
+
+#[derive(Debug, Clone, PartialEq)]
+#[repr(C)]
+pub struct BlockIQ2S {
+    pub(crate) d: f16,
+    pub(crate) qs: [u8; QK_K / 4],
+    pub(crate) qh: [u8; QK_K / 32],
+    pub(crate) scales: [u8; QK_K / 32],
+}
+const _: () = assert!(2 + QK_K / 4 + QK_K / 32 + QK_K / 32 == std::mem::size_of::<BlockIQ2S>());
+
+#[derive(Debug, Clone, PartialEq)]
+#[repr(C)]
+pub struct BlockIQ4NL {
+    pub(crate) d: f16,
+    pub(crate) qs: [u8; 16],
+}
+const _: () = assert!(2 + 16 == std::mem::size_of::<BlockIQ4NL>());
+
+#[derive(Debug, Clone, PartialEq)]
+#[repr(C)]
+pub struct BlockIQ1M {
+    pub(crate) qs: [u8; QK_K / 8],
+    pub(crate) qh: [u8; QK_K / 16],
+    pub(crate) scales: [u8; QK_K / 32],
+}
+const _: () = assert!(QK_K / 8 + QK_K / 16 + QK_K / 32 == std::mem::size_of::<BlockIQ1M>());
+
+pub(crate) const KSIGNS_IQ2XS: [u8; 128] = [
+    0, 129, 130, 3, 132, 5, 6, 135, 136, 9, 10, 139, 12, 141, 142, 15, 144, 17, 18, 147, 20, 149,
+    150, 23, 24, 153, 154, 27, 156, 29, 30, 159, 160, 33, 34, 163, 36, 165, 166, 39, 40, 169, 170,
+    43, 172, 45, 46, 175, 48, 177, 178, 51, 180, 53, 54, 183, 184, 57, 58, 187, 60, 189, 190, 63,
+    192, 65, 66, 195, 68, 197, 198, 71, 72, 201, 202, 75, 204, 77, 78, 207, 80, 209, 210, 83, 212,
+    85, 86, 215, 216, 89, 90, 219, 92, 221, 222, 95, 96, 225, 226, 99, 228, 101, 102, 231, 232,
+    105, 106, 235, 108, 237, 238, 111, 240, 113, 114, 243, 116, 245, 246, 119, 120, 249, 250, 123,
+    252, 125, 126, 255,
+];
+
+pub(crate) const KMASK_IQ2XS: [u8; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+
+pub(crate) const KVALUES_IQ4NL: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
+pub(crate) static IQ2XXS_GRID: [u64; 256] = [
+    0x0808080808080808,
+    0x080808080808082b,
+    0x0808080808081919,
+    0x0808080808082b08,
+    0x0808080808082b2b,
+    0x0808080808190819,
+    0x0808080808191908,
+    0x08080808082b0808,
+    0x08080808082b082b,
+    0x08080808082b2b08,
+    0x08080808082b2b2b,
+    0x0808080819080819,
+    0x0808080819081908,
+    0x0808080819190808,
+    0x0808080819192b08,
+    0x08080808192b0819,
+    0x08080808192b1908,
+    0x080808082b080808,
+    0x080808082b08082b,
+    0x080808082b082b2b,
+    0x080808082b2b082b,
+    0x0808081908080819,
+    0x0808081908081908,
+    0x0808081908190808,
+    0x0808081908191919,
+    0x0808081919080808,
+    0x080808192b081908,
+    0x080808192b192b08,
+    0x0808082b08080808,
+    0x0808082b0808082b,
+    0x0808082b082b082b,
+    0x0808082b2b08082b,
+    0x0808190808080819,
+    0x0808190808081908,
+    0x0808190808190808,
+    0x08081908082b0819,
+    0x08081908082b1908,
+    0x0808190819080808,
+    0x080819081908082b,
+    0x0808190819082b08,
+    0x08081908192b0808,
+    0x080819082b080819,
+    0x080819082b081908,
+    0x080819082b190808,
+    0x080819082b2b1908,
+    0x0808191908080808,
+    0x080819190808082b,
+    0x0808191908082b08,
+    0x08081919082b0808,
+    0x080819191908192b,
+    0x08081919192b2b19,
+    0x080819192b080808,
+    0x080819192b190819,
+    0x0808192b08082b19,
+    0x0808192b08190808,
+    0x0808192b19080808,
+    0x0808192b2b081908,
+    0x0808192b2b2b1908,
+    0x08082b0808080808,
+    0x08082b0808081919,
+    0x08082b0808082b08,
+    0x08082b0808191908,
+    0x08082b08082b2b08,
+    0x08082b0819080819,
+    0x08082b0819081908,
+    0x08082b0819190808,
+    0x08082b081919082b,
+    0x08082b082b082b08,
+    0x08082b1908081908,
+    0x08082b1919080808,
+    0x08082b2b0808082b,
+    0x08082b2b08191908,
+    0x0819080808080819,
+    0x0819080808081908,
+    0x0819080808190808,
+    0x08190808082b0819,
+    0x0819080819080808,
+    0x08190808192b0808,
+    0x081908082b081908,
+    0x081908082b190808,
+    0x081908082b191919,
+    0x0819081908080808,
+    0x0819081908082b08,
+    0x08190819082b0808,
+    0x0819081919190808,
+    0x0819081919192b2b,
+    0x081908192b080808,
+    0x0819082b082b1908,
+    0x0819082b19081919,
+    0x0819190808080808,
+    0x0819190808082b08,
+    0x08191908082b0808,
+    0x08191908082b1919,
+    0x0819190819082b19,
+    0x081919082b080808,
+    0x0819191908192b08,
+    0x08191919192b082b,
+    0x0819192b08080808,
+    0x0819192b0819192b,
+    0x08192b0808080819,
+    0x08192b0808081908,
+    0x08192b0808190808,
+    0x08192b0819080808,
+    0x08192b082b080819,
+    0x08192b1908080808,
+    0x08192b1908081919,
+    0x08192b192b2b0808,
+    0x08192b2b19190819,
+    0x082b080808080808,
+    0x082b08080808082b,
+    0x082b080808082b2b,
+    0x082b080819081908,
+    0x082b0808192b0819,
+    0x082b08082b080808,
+    0x082b08082b08082b,
+    0x082b0819082b2b19,
+    0x082b081919082b08,
+    0x082b082b08080808,
+    0x082b082b0808082b,
+    0x082b190808080819,
+    0x082b190808081908,
+    0x082b190808190808,
+    0x082b190819080808,
+    0x082b19081919192b,
+    0x082b191908080808,
+    0x082b191919080819,
+    0x082b1919192b1908,
+    0x082b192b2b190808,
+    0x082b2b0808082b08,
+    0x082b2b08082b0808,
+    0x082b2b082b191908,
+    0x082b2b2b19081908,
+    0x1908080808080819,
+    0x1908080808081908,
+    0x1908080808190808,
+    0x1908080808192b08,
+    0x19080808082b0819,
+    0x19080808082b1908,
+    0x1908080819080808,
+    0x1908080819082b08,
+    0x190808081919192b,
+    0x19080808192b0808,
+    0x190808082b080819,
+    0x190808082b081908,
+    0x190808082b190808,
+    0x1908081908080808,
+    0x19080819082b0808,
+    0x19080819192b0819,
+    0x190808192b080808,
+    0x190808192b081919,
+    0x1908082b08080819,
+    0x1908082b08190808,
+    0x1908082b19082b08,
+    0x1908082b1919192b,
+    0x1908082b192b2b08,
+    0x1908190808080808,
+    0x1908190808082b08,
+    0x19081908082b0808,
+    0x190819082b080808,
+    0x190819082b192b19,
+    0x190819190819082b,
+    0x19081919082b1908,
+    0x1908192b08080808,
+    0x19082b0808080819,
+    0x19082b0808081908,
+    0x19082b0808190808,
+    0x19082b0819080808,
+    0x19082b0819081919,
+    0x19082b1908080808,
+    0x19082b1919192b08,
+    0x19082b19192b0819,
+    0x19082b192b08082b,
+    0x19082b2b19081919,
+    0x19082b2b2b190808,
+    0x1919080808080808,
+    0x1919080808082b08,
+    0x1919080808190819,
+    0x1919080808192b19,
+    0x19190808082b0808,
+    0x191908082b080808,
+    0x191908082b082b08,
+    0x1919081908081908,
+    0x191908191908082b,
+    0x191908192b2b1908,
+    0x1919082b2b190819,
+    0x191919082b190808,
+    0x191919082b19082b,
+    0x1919191908082b2b,
+    0x1919192b08080819,
+    0x1919192b19191908,
+    0x19192b0808080808,
+    0x19192b0808190819,
+    0x19192b0808192b19,
+    0x19192b08192b1908,
+    0x19192b1919080808,
+    0x19192b2b08082b08,
+    0x192b080808081908,
+    0x192b080808190808,
+    0x192b080819080808,
+    0x192b0808192b2b08,
+    0x192b081908080808,
+    0x192b081919191919,
+    0x192b082b08192b08,
+    0x192b082b192b0808,
+    0x192b190808080808,
+    0x192b190808081919,
+    0x192b191908190808,
+    0x192b19190819082b,
+    0x192b19192b081908,
+    0x192b2b081908082b,
+    0x2b08080808080808,
+    0x2b0808080808082b,
+    0x2b08080808082b2b,
+    0x2b08080819080819,
+    0x2b0808082b08082b,
+    0x2b08081908081908,
+    0x2b08081908192b08,
+    0x2b08081919080808,
+    0x2b08082b08190819,
+    0x2b08190808080819,
+    0x2b08190808081908,
+    0x2b08190808190808,
+    0x2b08190808191919,
+    0x2b08190819080808,
+    0x2b081908192b0808,
+    0x2b08191908080808,
+    0x2b0819191908192b,
+    0x2b0819192b191908,
+    0x2b08192b08082b19,
+    0x2b08192b19080808,
+    0x2b08192b192b0808,
+    0x2b082b080808082b,
+    0x2b082b1908081908,
+    0x2b082b2b08190819,
+    0x2b19080808081908,
+    0x2b19080808190808,
+    0x2b190808082b1908,
+    0x2b19080819080808,
+    0x2b1908082b2b0819,
+    0x2b1908190819192b,
+    0x2b1908192b080808,
+    0x2b19082b19081919,
+    0x2b19190808080808,
+    0x2b191908082b082b,
+    0x2b19190819081908,
+    0x2b19191919190819,
+    0x2b192b082b080819,
+    0x2b192b19082b0808,
+    0x2b2b08080808082b,
+    0x2b2b080819190808,
+    0x2b2b08082b081919,
+    0x2b2b081908082b19,
+    0x2b2b082b08080808,
+    0x2b2b190808192b08,
+    0x2b2b2b0819190808,
+    0x2b2b2b1908081908,
+];
+
+pub(crate) static IQ2XS_GRID: [u64; 512] = [
+    0x0808080808080808,
+    0x080808080808082b,
+    0x0808080808081919,
+    0x0808080808082b08,
+    0x0808080808082b2b,
+    0x0808080808190819,
+    0x0808080808191908,
+    0x080808080819192b,
+    0x0808080808192b19,
+    0x08080808082b0808,
+    0x08080808082b082b,
+    0x08080808082b1919,
+    0x08080808082b2b08,
+    0x0808080819080819,
+    0x0808080819081908,
+    0x080808081908192b,
+    0x0808080819082b19,
+    0x0808080819190808,
+    0x080808081919082b,
+    0x0808080819191919,
+    0x0808080819192b08,
+    0x08080808192b0819,
+    0x08080808192b1908,
+    0x080808082b080808,
+    0x080808082b08082b,
+    0x080808082b081919,
+    0x080808082b082b08,
+    0x080808082b190819,
+    0x080808082b191908,
+    0x080808082b192b19,
+    0x080808082b2b0808,
+    0x0808081908080819,
+    0x0808081908081908,
+    0x080808190808192b,
+    0x0808081908082b19,
+    0x0808081908190808,
+    0x080808190819082b,
+    0x0808081908191919,
+    0x0808081908192b08,
+    0x0808081908192b2b,
+    0x08080819082b0819,
+    0x08080819082b1908,
+    0x0808081919080808,
+    0x080808191908082b,
+    0x0808081919081919,
+    0x0808081919082b08,
+    0x0808081919190819,
+    0x0808081919191908,
+    0x08080819192b0808,
+    0x08080819192b2b08,
+    0x080808192b080819,
+    0x080808192b081908,
+    0x080808192b190808,
+    0x0808082b08080808,
+    0x0808082b0808082b,
+    0x0808082b08081919,
+    0x0808082b08082b08,
+    0x0808082b08190819,
+    0x0808082b08191908,
+    0x0808082b082b0808,
+    0x0808082b19080819,
+    0x0808082b19081908,
+    0x0808082b19190808,
+    0x0808082b19191919,
+    0x0808082b2b080808,
+    0x0808082b2b082b2b,
+    0x0808190808080819,
+    0x0808190808081908,
+    0x080819080808192b,
+    0x0808190808082b19,
+    0x0808190808190808,
+    0x080819080819082b,
+    0x0808190808191919,
+    0x0808190808192b08,
+    0x08081908082b0819,
+    0x08081908082b1908,
+    0x0808190819080808,
+    0x080819081908082b,
+    0x0808190819081919,
+    0x0808190819082b08,
+    0x0808190819190819,
+    0x0808190819191908,
+    0x080819081919192b,
+    0x08081908192b0808,
+    0x080819082b080819,
+    0x080819082b081908,
+    0x080819082b190808,
+    0x0808191908080808,
+    0x080819190808082b,
+    0x0808191908081919,
+    0x0808191908082b08,
+    0x0808191908190819,
+    0x0808191908191908,
+    0x08081919082b0808,
+    0x0808191919080819,
+    0x0808191919081908,
+    0x0808191919190808,
+    0x08081919192b0819,
+    0x080819192b080808,
+    0x0808192b08080819,
+    0x0808192b08081908,
+    0x0808192b08190808,
+    0x0808192b082b192b,
+    0x0808192b19080808,
+    0x0808192b1908082b,
+    0x0808192b2b081908,
+    0x08082b0808080808,
+    0x08082b080808082b,
+    0x08082b0808081919,
+    0x08082b0808082b08,
+    0x08082b0808082b2b,
+    0x08082b0808190819,
+    0x08082b0808191908,
+    0x08082b08082b0808,
+    0x08082b08082b1919,
+    0x08082b0819080819,
+    0x08082b0819081908,
+    0x08082b0819190808,
+    0x08082b0819192b08,
+    0x08082b082b080808,
+    0x08082b082b2b0808,
+    0x08082b082b2b2b2b,
+    0x08082b1908080819,
+    0x08082b1908081908,
+    0x08082b1908190808,
+    0x08082b1919080808,
+    0x08082b192b080819,
+    0x08082b192b082b19,
+    0x08082b2b08080808,
+    0x08082b2b082b0808,
+    0x08082b2b082b2b08,
+    0x08082b2b2b19192b,
+    0x08082b2b2b2b0808,
+    0x0819080808080819,
+    0x0819080808081908,
+    0x081908080808192b,
+    0x0819080808082b19,
+    0x0819080808190808,
+    0x081908080819082b,
+    0x0819080808191919,
+    0x0819080808192b08,
+    0x08190808082b0819,
+    0x08190808082b1908,
+    0x0819080819080808,
+    0x081908081908082b,
+    0x0819080819081919,
+    0x0819080819082b08,
+    0x0819080819190819,
+    0x0819080819191908,
+    0x08190808192b0808,
+    0x08190808192b2b2b,
+    0x081908082b080819,
+    0x081908082b081908,
+    0x081908082b190808,
+    0x0819081908080808,
+    0x081908190808082b,
+    0x0819081908081919,
+    0x0819081908082b08,
+    0x0819081908190819,
+    0x0819081908191908,
+    0x08190819082b0808,
+    0x0819081919080819,
+    0x0819081919081908,
+    0x0819081919190808,
+    0x081908192b080808,
+    0x081908192b191908,
+    0x081908192b19192b,
+    0x0819082b08080819,
+    0x0819082b08081908,
+    0x0819082b0808192b,
+    0x0819082b08190808,
+    0x0819082b19080808,
+    0x0819082b192b0808,
+    0x0819190808080808,
+    0x081919080808082b,
+    0x0819190808081919,
+    0x0819190808082b08,
+    0x0819190808190819,
+    0x0819190808191908,
+    0x08191908082b0808,
+    0x0819190819080819,
+    0x0819190819081908,
+    0x0819190819082b19,
+    0x0819190819190808,
+    0x08191908192b1908,
+    0x081919082b080808,
+    0x0819191908080819,
+    0x0819191908081908,
+    0x0819191908190808,
+    0x0819191919080808,
+    0x0819192b08080808,
+    0x0819192b08191908,
+    0x0819192b19082b19,
+    0x08192b0808080819,
+    0x08192b0808081908,
+    0x08192b0808190808,
+    0x08192b080819082b,
+    0x08192b0819080808,
+    0x08192b0819191908,
+    0x08192b082b08192b,
+    0x08192b1908080808,
+    0x08192b1908081919,
+    0x08192b19192b192b,
+    0x08192b2b19190819,
+    0x08192b2b2b2b2b19,
+    0x082b080808080808,
+    0x082b08080808082b,
+    0x082b080808081919,
+    0x082b080808082b08,
+    0x082b080808082b2b,
+    0x082b080808190819,
+    0x082b080808191908,
+    0x082b0808082b0808,
+    0x082b080819080819,
+    0x082b080819081908,
+    0x082b080819190808,
+    0x082b08082b080808,
+    0x082b08082b2b0808,
+    0x082b081908080819,
+    0x082b081908081908,
+    0x082b081908190808,
+    0x082b081919080808,
+    0x082b081919082b08,
+    0x082b0819192b1919,
+    0x082b082b08080808,
+    0x082b082b082b082b,
+    0x082b082b2b080808,
+    0x082b082b2b2b2b08,
+    0x082b190808080819,
+    0x082b190808081908,
+    0x082b190808190808,
+    0x082b1908082b2b19,
+    0x082b190819080808,
+    0x082b191908080808,
+    0x082b191919080819,
+    0x082b19191919082b,
+    0x082b19192b192b19,
+    0x082b192b08080819,
+    0x082b192b08192b2b,
+    0x082b192b2b2b192b,
+    0x082b2b0808080808,
+    0x082b2b0808082b08,
+    0x082b2b0808082b2b,
+    0x082b2b08082b0808,
+    0x082b2b0819191919,
+    0x082b2b082b082b08,
+    0x082b2b082b2b082b,
+    0x082b2b19192b2b08,
+    0x082b2b192b190808,
+    0x082b2b2b08082b08,
+    0x082b2b2b082b0808,
+    0x082b2b2b2b08082b,
+    0x082b2b2b2b082b08,
+    0x082b2b2b2b082b2b,
+    0x1908080808080819,
+    0x1908080808081908,
+    0x190808080808192b,
+    0x1908080808082b19,
+    0x1908080808190808,
+    0x190808080819082b,
+    0x1908080808191919,
+    0x1908080808192b08,
+    0x19080808082b0819,
+    0x19080808082b1908,
+    0x1908080819080808,
+    0x190808081908082b,
+    0x1908080819081919,
+    0x1908080819082b08,
+    0x1908080819082b2b,
+    0x1908080819190819,
+    0x1908080819191908,
+    0x19080808192b0808,
+    0x19080808192b1919,
+    0x190808082b080819,
+    0x190808082b081908,
+    0x190808082b190808,
+    0x1908081908080808,
+    0x190808190808082b,
+    0x1908081908081919,
+    0x1908081908082b08,
+    0x1908081908190819,
+    0x1908081908191908,
+    0x19080819082b0808,
+    0x1908081919080819,
+    0x1908081919081908,
+    0x1908081919190808,
+    0x190808192b080808,
+    0x190808192b081919,
+    0x190808192b2b082b,
+    0x1908082b08080819,
+    0x1908082b08081908,
+    0x1908082b08190808,
+    0x1908082b0819082b,
+    0x1908082b082b2b19,
+    0x1908082b19080808,
+    0x1908190808080808,
+    0x190819080808082b,
+    0x1908190808081919,
+    0x1908190808082b08,
+    0x1908190808190819,
+    0x1908190808191908,
+    0x1908190808192b19,
+    0x19081908082b0808,
+    0x1908190819080819,
+    0x1908190819081908,
+    0x1908190819190808,
+    0x190819082b080808,
+    0x190819082b191908,
+    0x1908191908080819,
+    0x1908191908081908,
+    0x1908191908190808,
+    0x19081919082b1908,
+    0x1908191919080808,
+    0x190819192b192b2b,
+    0x1908192b08080808,
+    0x1908192b08082b2b,
+    0x1908192b19081908,
+    0x1908192b19190808,
+    0x19082b0808080819,
+    0x19082b0808081908,
+    0x19082b0808190808,
+    0x19082b0819080808,
+    0x19082b0819081919,
+    0x19082b0819191908,
+    0x19082b08192b082b,
+    0x19082b1908080808,
+    0x19082b1908190819,
+    0x19082b1919081908,
+    0x19082b1919190808,
+    0x19082b19192b2b19,
+    0x19082b2b08081908,
+    0x1919080808080808,
+    0x191908080808082b,
+    0x1919080808081919,
+    0x1919080808082b08,
+    0x1919080808190819,
+    0x1919080808191908,
+    0x19190808082b0808,
+    0x19190808082b2b08,
+    0x1919080819080819,
+    0x1919080819081908,
+    0x1919080819190808,
+    0x191908082b080808,
+    0x1919081908080819,
+    0x1919081908081908,
+    0x1919081908190808,
+    0x1919081908191919,
+    0x1919081919080808,
+    0x191908191908082b,
+    0x1919082b08080808,
+    0x1919082b19081908,
+    0x1919082b2b2b2b2b,
+    0x1919190808080819,
+    0x1919190808081908,
+    0x1919190808190808,
+    0x19191908082b0819,
+    0x1919190819080808,
+    0x19191908192b0808,
+    0x191919082b080819,
+    0x191919082b2b0819,
+    0x1919191908080808,
+    0x1919191908082b08,
+    0x191919192b080808,
+    0x191919192b082b08,
+    0x1919192b082b0819,
+    0x1919192b192b2b08,
+    0x1919192b2b2b0819,
+    0x19192b0808080808,
+    0x19192b0808191908,
+    0x19192b0819080819,
+    0x19192b0819190808,
+    0x19192b082b192b19,
+    0x19192b1908192b2b,
+    0x19192b1919080808,
+    0x19192b191908082b,
+    0x19192b2b2b081919,
+    0x192b080808080819,
+    0x192b080808081908,
+    0x192b080808190808,
+    0x192b080819080808,
+    0x192b080819191908,
+    0x192b0808192b082b,
+    0x192b08082b08192b,
+    0x192b08082b2b2b19,
+    0x192b081908080808,
+    0x192b082b082b1908,
+    0x192b082b19082b2b,
+    0x192b082b2b19082b,
+    0x192b190808080808,
+    0x192b19080819192b,
+    0x192b191908190808,
+    0x192b191919080808,
+    0x192b191919081919,
+    0x192b19192b2b1908,
+    0x192b2b0808080819,
+    0x192b2b08192b2b2b,
+    0x192b2b19082b1919,
+    0x192b2b2b0808192b,
+    0x192b2b2b19191908,
+    0x192b2b2b192b082b,
+    0x2b08080808080808,
+    0x2b0808080808082b,
+    0x2b08080808081919,
+    0x2b08080808082b08,
+    0x2b08080808190819,
+    0x2b08080808191908,
+    0x2b080808082b0808,
+    0x2b080808082b2b2b,
+    0x2b08080819080819,
+    0x2b08080819081908,
+    0x2b08080819190808,
+    0x2b0808082b080808,
+    0x2b0808082b08082b,
+    0x2b0808082b2b2b08,
+    0x2b0808082b2b2b2b,
+    0x2b08081908080819,
+    0x2b08081908081908,
+    0x2b0808190808192b,
+    0x2b08081908190808,
+    0x2b08081919080808,
+    0x2b08081919190819,
+    0x2b08081919192b19,
+    0x2b08082b08080808,
+    0x2b08082b082b0808,
+    0x2b08082b2b080808,
+    0x2b08082b2b08082b,
+    0x2b08082b2b2b0808,
+    0x2b08082b2b2b2b08,
+    0x2b08190808080819,
+    0x2b08190808081908,
+    0x2b08190808190808,
+    0x2b0819080819082b,
+    0x2b08190808191919,
+    0x2b08190819080808,
+    0x2b081908192b0808,
+    0x2b0819082b082b19,
+    0x2b08191908080808,
+    0x2b08191919081908,
+    0x2b0819192b2b1919,
+    0x2b08192b08192b08,
+    0x2b08192b192b2b2b,
+    0x2b082b0808080808,
+    0x2b082b0808082b08,
+    0x2b082b08082b1919,
+    0x2b082b0819192b2b,
+    0x2b082b082b080808,
+    0x2b082b082b08082b,
+    0x2b082b082b2b2b08,
+    0x2b082b190808192b,
+    0x2b082b2b082b082b,
+    0x2b082b2b2b080808,
+    0x2b082b2b2b082b08,
+    0x2b082b2b2b19192b,
+    0x2b082b2b2b2b2b08,
+    0x2b19080808080819,
+    0x2b19080808081908,
+    0x2b19080808190808,
+    0x2b19080819080808,
+    0x2b1908081919192b,
+    0x2b1908082b081908,
+    0x2b19081908080808,
+    0x2b190819082b082b,
+    0x2b190819192b1908,
+    0x2b19082b1919192b,
+    0x2b19082b2b082b19,
+    0x2b19190808080808,
+    0x2b19190808081919,
+    0x2b19190819081908,
+    0x2b19190819190808,
+    0x2b19190819192b08,
+    0x2b191919082b2b19,
+    0x2b1919192b190808,
+    0x2b1919192b19082b,
+    0x2b19192b19080819,
+    0x2b192b0819190819,
+    0x2b192b082b2b192b,
+    0x2b192b1919082b19,
+    0x2b192b2b08191919,
+    0x2b192b2b192b0808,
+    0x2b2b080808080808,
+    0x2b2b08080808082b,
+    0x2b2b080808082b08,
+    0x2b2b080808082b2b,
+    0x2b2b0808082b0808,
+    0x2b2b0808082b2b2b,
+    0x2b2b08082b2b0808,
+    0x2b2b081919190819,
+    0x2b2b081919192b19,
+    0x2b2b08192b2b192b,
+    0x2b2b082b08080808,
+    0x2b2b082b0808082b,
+    0x2b2b082b08082b08,
+    0x2b2b082b082b2b2b,
+    0x2b2b082b2b080808,
+    0x2b2b082b2b2b0808,
+    0x2b2b190819080808,
+    0x2b2b19082b191919,
+    0x2b2b192b192b1919,
+    0x2b2b192b2b192b08,
+    0x2b2b2b0808082b2b,
+    0x2b2b2b08082b0808,
+    0x2b2b2b08082b082b,
+    0x2b2b2b08082b2b08,
+    0x2b2b2b082b2b0808,
+    0x2b2b2b082b2b2b08,
+    0x2b2b2b1908081908,
+    0x2b2b2b192b081908,
+    0x2b2b2b192b08192b,
+    0x2b2b2b2b082b2b08,
+    0x2b2b2b2b082b2b2b,
+    0x2b2b2b2b2b190819,
+    0x2b2b2b2b2b2b2b2b,
+];
+
+pub(crate) static IQ3XXS_GRID: [u32; 256] = [
+    0x04040404, 0x04040414, 0x04040424, 0x04040c0c, 0x04040c1c, 0x04040c3e, 0x04041404, 0x04041414,
+    0x04041c0c, 0x04042414, 0x04043e1c, 0x04043e2c, 0x040c040c, 0x040c041c, 0x040c0c04, 0x040c0c14,
+    0x040c140c, 0x040c142c, 0x040c1c04, 0x040c1c14, 0x040c240c, 0x040c2c24, 0x040c3e04, 0x04140404,
+    0x04140414, 0x04140424, 0x04140c0c, 0x04141404, 0x04141414, 0x04141c0c, 0x04141c1c, 0x04141c3e,
+    0x04142c0c, 0x04142c3e, 0x04143e2c, 0x041c040c, 0x041c043e, 0x041c0c04, 0x041c0c14, 0x041c142c,
+    0x041c3e04, 0x04240c1c, 0x04241c3e, 0x04242424, 0x04242c3e, 0x04243e1c, 0x04243e2c, 0x042c040c,
+    0x042c043e, 0x042c1c14, 0x042c2c14, 0x04341c2c, 0x04343424, 0x043e0c04, 0x043e0c24, 0x043e0c34,
+    0x043e241c, 0x043e340c, 0x0c04040c, 0x0c04041c, 0x0c040c04, 0x0c040c14, 0x0c04140c, 0x0c04141c,
+    0x0c041c04, 0x0c041c14, 0x0c041c24, 0x0c04243e, 0x0c042c04, 0x0c0c0404, 0x0c0c0414, 0x0c0c0c0c,
+    0x0c0c1404, 0x0c0c1414, 0x0c14040c, 0x0c14041c, 0x0c140c04, 0x0c140c14, 0x0c14140c, 0x0c141c04,
+    0x0c143e14, 0x0c1c0404, 0x0c1c0414, 0x0c1c1404, 0x0c1c1c0c, 0x0c1c2434, 0x0c1c3434, 0x0c24040c,
+    0x0c24042c, 0x0c242c04, 0x0c2c1404, 0x0c2c1424, 0x0c2c2434, 0x0c2c3e0c, 0x0c34042c, 0x0c3e1414,
+    0x0c3e2404, 0x14040404, 0x14040414, 0x14040c0c, 0x14040c1c, 0x14041404, 0x14041414, 0x14041434,
+    0x14041c0c, 0x14042414, 0x140c040c, 0x140c041c, 0x140c042c, 0x140c0c04, 0x140c0c14, 0x140c140c,
+    0x140c1c04, 0x140c341c, 0x140c343e, 0x140c3e04, 0x14140404, 0x14140414, 0x14140c0c, 0x14140c3e,
+    0x14141404, 0x14141414, 0x14141c3e, 0x14142404, 0x14142c2c, 0x141c040c, 0x141c0c04, 0x141c0c24,
+    0x141c3e04, 0x141c3e24, 0x14241c2c, 0x14242c1c, 0x142c041c, 0x142c143e, 0x142c240c, 0x142c3e24,
+    0x143e040c, 0x143e041c, 0x143e0c34, 0x143e242c, 0x1c04040c, 0x1c040c04, 0x1c040c14, 0x1c04140c,
+    0x1c04141c, 0x1c042c04, 0x1c04342c, 0x1c043e14, 0x1c0c0404, 0x1c0c0414, 0x1c0c1404, 0x1c0c1c0c,
+    0x1c0c2424, 0x1c0c2434, 0x1c14040c, 0x1c14041c, 0x1c140c04, 0x1c14142c, 0x1c142c14, 0x1c143e14,
+    0x1c1c0c0c, 0x1c1c1c1c, 0x1c241c04, 0x1c24243e, 0x1c243e14, 0x1c2c0404, 0x1c2c0434, 0x1c2c1414,
+    0x1c2c2c2c, 0x1c340c24, 0x1c341c34, 0x1c34341c, 0x1c3e1c1c, 0x1c3e3404, 0x24040424, 0x24040c3e,
+    0x24041c2c, 0x24041c3e, 0x24042c1c, 0x24042c3e, 0x240c3e24, 0x24141404, 0x24141c3e, 0x24142404,
+    0x24143404, 0x24143434, 0x241c043e, 0x241c242c, 0x24240424, 0x24242c0c, 0x24243424, 0x242c142c,
+    0x242c241c, 0x242c3e04, 0x243e042c, 0x243e0c04, 0x243e0c14, 0x243e1c04, 0x2c040c14, 0x2c04240c,
+    0x2c043e04, 0x2c0c0404, 0x2c0c0434, 0x2c0c1434, 0x2c0c2c2c, 0x2c140c24, 0x2c141c14, 0x2c143e14,
+    0x2c1c0414, 0x2c1c2c1c, 0x2c240c04, 0x2c24141c, 0x2c24143e, 0x2c243e14, 0x2c2c0414, 0x2c2c1c0c,
+    0x2c342c04, 0x2c3e1424, 0x2c3e2414, 0x34041424, 0x34042424, 0x34042434, 0x34043424, 0x340c140c,
+    0x340c340c, 0x34140c3e, 0x34143424, 0x341c1c04, 0x341c1c34, 0x34242424, 0x342c042c, 0x342c2c14,
+    0x34341c1c, 0x343e041c, 0x343e140c, 0x3e04041c, 0x3e04042c, 0x3e04043e, 0x3e040c04, 0x3e041c14,
+    0x3e042c14, 0x3e0c1434, 0x3e0c2404, 0x3e140c14, 0x3e14242c, 0x3e142c14, 0x3e1c0404, 0x3e1c0c2c,
+    0x3e1c1c1c, 0x3e1c3404, 0x3e24140c, 0x3e24240c, 0x3e2c0404, 0x3e2c0414, 0x3e2c1424, 0x3e341c04,
+];
+
+fn u16_slice_as_bytes(qs: &[u16]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(qs.as_ptr().cast(), qs.len() * 2) }
+}
+
+fn iq_vec_dot_q8k<T: GgmlType<VecDotType = BlockQ8K>>(n: usize, xs: &[T], ys: &[BlockQ8K]) -> f32 {
+    debug_assert!(
+        n.is_multiple_of(QK_K),
+        "vec_dot: n={n} not divisible by {QK_K}"
+    );
+    let nb = n / QK_K;
+    debug_assert!(
+        xs.len() >= nb && ys.len() >= nb,
+        "vec_dot: block count mismatch"
+    );
+    let mut sumf = 0f32;
+    let mut tmp = [0f32; QK_K];
+    for i in 0..nb {
+        T::to_float(&xs[i..i + 1], &mut tmp);
+        let d8 = ys[i].d;
+        for (t, q) in tmp.iter().zip(ys[i].qs.iter()) {
+            sumf += t * (*q as f32) * d8;
+        }
+    }
+    sumf
+}
+
+impl GgmlType for BlockIQ2XXS {
+    const DTYPE: GgmlDType = GgmlDType::IQ2_XXS;
+    const BLCK_SIZE: usize = QK_K;
+    type VecDotType = BlockQ8K;
+
+    fn to_float(xs: &[Self], ys: &mut [f32]) {
+        let k = ys.len();
+        debug_assert!(
+            k.is_multiple_of(QK_K),
+            "IQ2_XXS: {k} not divisible by {QK_K}"
+        );
+        debug_assert_eq!(xs.len(), k / QK_K, "IQ2_XXS: block count mismatch");
+        for (block_idx, block) in xs.iter().enumerate() {
+            let d = block.d.to_f32();
+            let qs_bytes = u16_slice_as_bytes(&block.qs);
+            for ib in 0..8usize {
+                let q2 = &qs_bytes[8 * ib..8 * ib + 8];
+                let aux32_g = LittleEndian::read_u32(&q2[0..4]);
+                let aux32_s = LittleEndian::read_u32(&q2[4..8]);
+                let aux8 = aux32_g.to_le_bytes();
+                let block_scale = d * (0.5 + (aux32_s >> 28) as f32) * 0.25;
+                for il in 0..4usize {
+                    let grid = IQ2XXS_GRID[aux8[il] as usize].to_le_bytes();
+                    let signs = KSIGNS_IQ2XS[((aux32_s >> (7 * il)) & 127) as usize];
+                    let base = block_idx * QK_K + 32 * ib + 8 * il;
+                    for j in 0..8usize {
+                        let sign = if signs & KMASK_IQ2XS[j] != 0 {
+                            -1.0
+                        } else {
+                            1.0
+                        };
+                        ys[base + j] = block_scale * grid[j] as f32 * sign;
+                    }
+                }
+            }
+        }
+    }
+
+    fn from_float(_xs: &[f32], _ys: &mut [Self]) {
+        panic!("IQ2_XXS quantization from float is not supported");
+    }
+
+    fn vec_dot(n: usize, xs: &[Self], ys: &[Self::VecDotType]) -> f32 {
+        Self::vec_dot_unopt(n, xs, ys)
+    }
+
+    fn vec_dot_unopt(n: usize, xs: &[Self], ys: &[Self::VecDotType]) -> f32 {
+        iq_vec_dot_q8k(n, xs, ys)
+    }
+}
+
+impl GgmlType for BlockIQ2XS {
+    const DTYPE: GgmlDType = GgmlDType::IQ2_XS;
+    const BLCK_SIZE: usize = QK_K;
+    type VecDotType = BlockQ8K;
+
+    fn to_float(xs: &[Self], ys: &mut [f32]) {
+        let k = ys.len();
+        debug_assert!(
+            k.is_multiple_of(QK_K),
+            "IQ2_XS: {k} not divisible by {QK_K}"
+        );
+        debug_assert_eq!(xs.len(), k / QK_K, "IQ2_XS: block count mismatch");
+        for (block_idx, block) in xs.iter().enumerate() {
+            let d = block.d.to_f32();
+            let qs_bytes = u16_slice_as_bytes(&block.qs);
+            for ib in 0..8usize {
+                let sc = block.scales[ib];
+                let base = block_idx * QK_K + 32 * ib;
+                for il in 0..4usize {
+                    let q_val =
+                        LittleEndian::read_u16(&qs_bytes[8 * ib + 2 * il..8 * ib + 2 * il + 2]);
+                    let scale_nibble = ((sc >> (4 * (il / 2))) & 0x0f) as f32;
+                    let block_scale = d * (0.5 + scale_nibble) * 0.25;
+                    let grid_idx = (q_val & 0x1ff) as usize;
+                    let sign_idx = ((q_val >> 9) & 0x7f) as usize;
+                    let grid = IQ2XS_GRID[grid_idx].to_le_bytes();
+                    let signs = KSIGNS_IQ2XS[sign_idx];
+                    for j in 0..8usize {
+                        let sign = if signs & KMASK_IQ2XS[j] != 0 {
+                            -1.0
+                        } else {
+                            1.0
+                        };
+                        ys[base + 8 * il + j] = block_scale * grid[j] as f32 * sign;
+                    }
+                }
+            }
+        }
+    }
+
+    fn from_float(_xs: &[f32], _ys: &mut [Self]) {
+        panic!("IQ2_XS quantization from float is not supported");
+    }
+
+    fn vec_dot(n: usize, xs: &[Self], ys: &[Self::VecDotType]) -> f32 {
+        Self::vec_dot_unopt(n, xs, ys)
+    }
+
+    fn vec_dot_unopt(n: usize, xs: &[Self], ys: &[Self::VecDotType]) -> f32 {
+        iq_vec_dot_q8k(n, xs, ys)
+    }
+}
+
+impl GgmlType for BlockIQ3XXS {
+    const DTYPE: GgmlDType = GgmlDType::IQ3_XXS;
+    const BLCK_SIZE: usize = QK_K;
+    type VecDotType = BlockQ8K;
+
+    fn to_float(xs: &[Self], ys: &mut [f32]) {
+        let k = ys.len();
+        debug_assert!(
+            k.is_multiple_of(QK_K),
+            "IQ3_XXS: {k} not divisible by {QK_K}"
+        );
+        debug_assert_eq!(xs.len(), k / QK_K, "IQ3_XXS: block count mismatch");
+        for (block_idx, block) in xs.iter().enumerate() {
+            let d = block.d.to_f32();
+            let qs = &block.qs;
+            for ib in 0..8usize {
+                let q3 = &qs[8 * ib..8 * ib + 8];
+                let gas0 = LittleEndian::read_u16(&qs[64 + 4 * ib..64 + 4 * ib + 2]) as u32;
+                let gas1 = LittleEndian::read_u16(&qs[64 + 4 * ib + 2..64 + 4 * ib + 4]) as u32;
+                let aux32 = gas0 | (gas1 << 16);
+                let base_scale = d * (0.5 + (aux32 >> 28) as f32) * 0.5;
+                for il in 0..4usize {
+                    let grid1 = IQ3XXS_GRID[q3[2 * il] as usize].to_le_bytes();
+                    let grid2 = IQ3XXS_GRID[q3[2 * il + 1] as usize].to_le_bytes();
+                    let signs = KSIGNS_IQ2XS[((aux32 >> (7 * il)) & 127) as usize];
+                    let base = block_idx * QK_K + 32 * ib + 8 * il;
+                    for j in 0..4usize {
+                        let s0 = if signs & KMASK_IQ2XS[j] != 0 {
+                            -1.0
+                        } else {
+                            1.0
+                        };
+                        let s1 = if signs & KMASK_IQ2XS[j + 4] != 0 {
+                            -1.0
+                        } else {
+                            1.0
+                        };
+                        ys[base + j] = base_scale * grid1[j] as f32 * s0;
+                        ys[base + j + 4] = base_scale * grid2[j] as f32 * s1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn from_float(_xs: &[f32], _ys: &mut [Self]) {
+        panic!("IQ3_XXS quantization from float is not supported");
+    }
+
+    fn vec_dot(n: usize, xs: &[Self], ys: &[Self::VecDotType]) -> f32 {
+        Self::vec_dot_unopt(n, xs, ys)
+    }
+
+    fn vec_dot_unopt(n: usize, xs: &[Self], ys: &[Self::VecDotType]) -> f32 {
+        iq_vec_dot_q8k(n, xs, ys)
+    }
+}
+
+impl GgmlType for BlockIQ4XS {
+    const DTYPE: GgmlDType = GgmlDType::IQ4_XS;
+    const BLCK_SIZE: usize = QK_K;
+    type VecDotType = BlockQ8K;
+
+    fn to_float(xs: &[Self], ys: &mut [f32]) {
+        let k = ys.len();
+        debug_assert!(
+            k.is_multiple_of(QK_K),
+            "IQ4_XS: {k} not divisible by {QK_K}"
+        );
+        debug_assert_eq!(xs.len(), k / QK_K, "IQ4_XS: block count mismatch");
+        for (block_idx, block) in xs.iter().enumerate() {
+            let d = block.d.to_f32();
+            let scales_h = block.scales_h;
+            let scales_l = &block.scales_l;
+            let qs = &block.qs;
+            for ib in 0..8usize {
+                let low = (scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0f;
+                let high = ((scales_h >> (2 * ib)) & 0x03) as u8;
+                let scale = (low | (high << 4)) as i32 - 32;
+                let block_scale = d * scale as f32;
+                for il in 0..4usize {
+                    let base = block_idx * QK_K + 32 * ib + 4 * il;
+                    let q4 = &qs[16 * ib + 4 * il..16 * ib + 4 * il + 4];
+                    for j in 0..4usize {
+                        let lo = (q4[j] & 0x0f) as usize;
+                        let hi = (q4[j] >> 4) as usize;
+                        ys[base + j] = block_scale * KVALUES_IQ4NL[lo] as f32;
+                        ys[base + 16 + j] = block_scale * KVALUES_IQ4NL[hi] as f32;
+                    }
+                }
+            }
+        }
+    }
+
+    fn from_float(_xs: &[f32], _ys: &mut [Self]) {
+        panic!("IQ4_XS quantization from float is not supported");
+    }
+
+    fn vec_dot(n: usize, xs: &[Self], ys: &[Self::VecDotType]) -> f32 {
+        Self::vec_dot_unopt(n, xs, ys)
+    }
+
+    fn vec_dot_unopt(n: usize, xs: &[Self], ys: &[Self::VecDotType]) -> f32 {
+        iq_vec_dot_q8k(n, xs, ys)
+    }
+}
+
+// The remaining IQ formats are kept as native raw blocks. CUDA has dedicated
+// dequantization/GEMM support for them; the CPU path intentionally does not
+// synthesize these formats, so it reports them as unsupported.
+macro_rules! impl_native_iq_raw {
+    ($block:ty, $dtype:expr, $blck:expr, $name:literal) => {
+        impl GgmlType for $block {
+            const DTYPE: GgmlDType = $dtype;
+            const BLCK_SIZE: usize = $blck;
+            type VecDotType = BlockQ8K;
+
+            fn to_float(_xs: &[Self], _ys: &mut [f32]) {
+                panic!(concat!($name, " CPU dequantization is not implemented"));
+            }
+
+            fn from_float(_xs: &[f32], _ys: &mut [Self]) {
+                panic!(concat!($name, " quantization from float is not supported"));
+            }
+
+            fn vec_dot(_n: usize, _xs: &[Self], _ys: &[Self::VecDotType]) -> f32 {
+                panic!(concat!($name, " CPU dot product is not implemented"));
+            }
+
+            fn vec_dot_unopt(_n: usize, _xs: &[Self], _ys: &[Self::VecDotType]) -> f32 {
+                panic!(concat!($name, " CPU dot product is not implemented"));
+            }
+        }
+    };
+}
+
+impl_native_iq_raw!(BlockIQ1S, GgmlDType::IQ1_S, QK_K, "IQ1_S");
+impl_native_iq_raw!(BlockIQ3S, GgmlDType::IQ3_S, QK_K, "IQ3_S");
+impl_native_iq_raw!(BlockIQ2S, GgmlDType::IQ2_S, QK_K, "IQ2_S");
+impl_native_iq_raw!(BlockIQ4NL, GgmlDType::IQ4_NL, 32, "IQ4_NL");
+impl_native_iq_raw!(BlockIQ1M, GgmlDType::IQ1_M, QK_K, "IQ1_M");
+
 macro_rules! verify_block_size {
     ( $block_type:ident ) => {
         const _: () =
@@ -2851,6 +4045,27 @@ macro_rules! verify_block_sizes {
 }
 
 verify_block_sizes!(
-    BlockQ4_0, BlockQ4_1, BlockQ5_0, BlockQ5_1, BlockQ8_0, BlockQ8_1, BlockQ2K, BlockQ3K, BlockQ4K,
-    BlockQ5K, BlockQ6K, BlockQ8K, f32, f16, bf16
+    BlockQ4_0,
+    BlockQ4_1,
+    BlockQ5_0,
+    BlockQ5_1,
+    BlockQ8_0,
+    BlockQ8_1,
+    BlockQ2K,
+    BlockQ3K,
+    BlockQ4K,
+    BlockQ5K,
+    BlockQ6K,
+    BlockQ8K,
+    f32,
+    f16,
+    bf16,
+    BlockIQ2XXS,
+    BlockIQ2XS,
+    BlockIQ3XXS,
+    BlockIQ4XS,
+    BlockIQ1S,
+    BlockIQ3S,
+    BlockIQ2S,
+    BlockIQ1M
 );

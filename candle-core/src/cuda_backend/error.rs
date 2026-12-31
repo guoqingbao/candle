@@ -43,6 +43,9 @@ pub enum CudaError {
         cuda: cudarc::driver::DriverError,
         module_name: String,
     },
+
+    #[error("failed to set cuBLAS workspace, status {0:?}")]
+    BlasWorkspace(cudarc::cublas::sys::cublasStatus_t),
 }
 
 impl From<CudaError> for crate::Error {

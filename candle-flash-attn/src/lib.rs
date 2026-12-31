@@ -211,6 +211,9 @@ impl FlashAttn {
                 /* mm_prefix_ranges_ptr */ std::ptr::null(),
                 /* mm_prefix_range_batch_stride */ 0,
                 /* max_mm_prefix_ranges */ 0,
+                /* num_splits */ 1,
+                /* softmax_lseaccum_ptr */ std::ptr::null(),
+                /* oaccum_ptr */ std::ptr::null(),
                 /* stream_ptr */ stream.cu_stream() as *mut core::ffi::c_void,
             )
         }
@@ -458,6 +461,11 @@ struct FlashAttnVarLen {
     pub window_size_left: Option<usize>,
     pub window_size_right: Option<usize>,
     pub softcap: Option<f32>,
+    // Number of split-KV partitions for the decode path. None (or 1) uses a
+    // single split; >1 partitions the key sequence and merges partial results
+    // through the lse/o accumulators, improving SM utilization for small-batch
+    // decode with long contexts.
+    pub num_splits: Option<usize>,
 }
 
 impl FlashAttnVarLen {
@@ -723,6 +731,36 @@ impl FlashAttnVarLen {
             window_size_right = self.max_seqlen_k as i32;
         }
 
+        // Split-KV decode: partition the key sequence across num_splits and
+        // merge the partial results through the lse/o accumulators. This
+        // improves SM utilization for small-batch decode with long contexts.
+        let num_splits = self.num_splits.unwrap_or(1);
+        if num_splits > 1 && total_q != batch_size * self.max_seqlen_q {
+            // The split-KV combine kernel indexes the output by (split, batch,
+            // head, max_seqlen_q), which is only in-bounds when every sequence
+            // has the full max_seqlen_q queries. Ragged varlen + split-KV would
+            // write past the end of the output buffer.
+            candle::bail!(
+                "split-KV (num_splits={num_splits}) requires uniform query lengths; \
+                 got total_q={total_q} for batch {batch_size} x max_seqlen_q {}",
+                self.max_seqlen_q
+            );
+        }
+        let lseaccum = if num_splits > 1 {
+            Some(dev.alloc_zeros::<f32>(num_splits * batch_size * num_heads * seqlen_q_rounded)?)
+        } else {
+            None
+        };
+        let oaccum = if num_splits > 1 {
+            // The split-KV kernel writes every partition of oaccum before the
+            // merge reads it, so an uninitialized allocation is safe here.
+            Some(unsafe { dev.alloc::<T>(
+                num_splits * batch_size * num_heads * seqlen_q_rounded * head_size_rounded,
+            ) }?)
+        } else {
+            None
+        };
+
         unsafe {
             let (q_ptr, _guard) = q.device_ptr(&stream);
             let (k_ptr, _guard) = k.device_ptr(&stream);
@@ -767,6 +805,14 @@ impl FlashAttnVarLen {
                 } else {
                     (std::ptr::null(), 0, 0)
                 };
+            let (lseaccum_ptr, oaccum_ptr) = match (lseaccum.as_ref(), oaccum.as_ref()) {
+                (Some(l), Some(o)) => {
+                    let (l_ptr, _l_guard) = l.device_ptr(&stream);
+                    let (o_ptr, _o_guard) = o.device_ptr(&stream);
+                    (l_ptr as *const core::ffi::c_void, o_ptr as *const core::ffi::c_void)
+                }
+                _ => (std::ptr::null(), std::ptr::null()),
+            };
             ffi::run_mha(
                 q_ptr as *const core::ffi::c_void,
                 k_ptr as *const core::ffi::c_void,
@@ -812,6 +858,9 @@ impl FlashAttnVarLen {
                 /* mm_prefix_ranges_ptr */ mm_prefix_ranges_ptr,
                 /* mm_prefix_range_batch_stride */ mm_prefix_range_batch_stride,
                 /* max_mm_prefix_ranges */ max_mm_prefix_ranges,
+                /* num_splits */ num_splits as i32,
+                /* softmax_lseaccum_ptr */ lseaccum_ptr,
+                /* oaccum_ptr */ oaccum_ptr,
                 /* stream_ptr */ stream.cu_stream() as *mut core::ffi::c_void,
             )
         }
@@ -903,6 +952,7 @@ pub fn flash_attn_varlen(
         window_size_left,
         window_size_right,
         softcap: None,
+        num_splits: None,
     };
     q.apply_op3(k, v, op)
 }
@@ -960,6 +1010,7 @@ pub fn flash_attn_varlen_windowed(
         window_size_left,
         window_size_right,
         softcap: None,
+        num_splits: None,
     };
     q.apply_op3(k, v, op)
 }
@@ -1017,6 +1068,7 @@ pub fn flash_attn_varlen_paged_windowed(
         window_size_left,
         window_size_right,
         softcap,
+        num_splits: None,
     };
     q.apply_op3(k, v, op)
 }
@@ -1071,6 +1123,7 @@ pub fn flash_attn_varlen_alibi(
         window_size_left,
         window_size_right,
         softcap: None,
+        num_splits: None,
     };
     q.apply_op3(k, v, op)
 }
@@ -1130,6 +1183,7 @@ pub fn flash_attn_varlen_alibi_windowed(
         window_size_left,
         window_size_right,
         softcap: None,
+        num_splits: None,
     };
     q.apply_op3(k, v, op)
 }
@@ -1191,6 +1245,281 @@ pub fn flash_attn_varlen_alibi_windowed_softcap(
         window_size_left,
         window_size_right,
         softcap: Some(softcap),
+        num_splits: None,
     };
     q.apply_op3(k, v, op)
+}
+
+/// Convert the batched paged-kvcache inputs to the variable-length paged
+/// layout that the kernel expects.
+///
+/// `q` is `[batch, seqlen_q, heads, dim]`, `k_cache`/`v_cache` are paged
+/// pools `[num_pages, page_block_size, kv_heads, dim]`, `context_lens` is
+/// `[batch]` (valid key/value tokens per sequence) and `block_table` is
+/// `[batch, max_blocks]`.
+fn kvcache_to_varlen(
+    q: &Tensor,
+    k_cache: &Tensor,
+    v_cache: &Tensor,
+    context_lens: &Tensor,
+    block_table: &Tensor,
+) -> Result<(Tensor, Tensor, Tensor, Tensor, usize, usize)> {
+    let (batch, seqlen_q, num_heads, head_size) = q.dims4()?;
+    let (num_pages, page_block_size, num_heads_k, k_head_size) = k_cache.dims4()?;
+    let (v_num_pages, v_page_block_size, v_num_heads_k, v_head_size) = v_cache.dims4()?;
+    if (num_pages, page_block_size, num_heads_k, k_head_size)
+        != (v_num_pages, v_page_block_size, v_num_heads_k, v_head_size)
+    {
+        candle::bail!("k_cache {:?} and v_cache {:?} shapes must match", k_cache.shape(), v_cache.shape());
+    }
+    if head_size != k_head_size {
+        candle::bail!("head size mismatch between q ({head_size}) and k_cache ({k_head_size})");
+    }
+    if num_heads % num_heads_k != 0 {
+        candle::bail!(
+            "number of k/v heads {num_heads_k} must divide number of query heads {num_heads}"
+        );
+    }
+    if page_block_size % 32 != 0 {
+        candle::bail!(
+            "paged flash-attn requires the k_cache page size to be a multiple of 32 (got {page_block_size})"
+        );
+    }
+
+    // Flatten the batched query to the varlen layout [batch*seqlen_q, heads, dim].
+    let q = q.contiguous()?.reshape((batch * seqlen_q, num_heads, head_size))?;
+
+    // Cumulative query lengths: [0, sq, 2*sq, ...] as u32 (the kernel reads u32).
+    let sq = Tensor::new(&[seqlen_q as u32], q.device())?;
+    let seqlens_q = Tensor::arange(0u32, (batch + 1) as u32, q.device())?.broadcast_mul(&sq)?;
+
+    // Cumulative key lengths from the per-sequence context lengths, with a
+    // leading zero: [0, cl0, cl0+cl1, ...].
+    let context_lens = context_lens.to_dtype(DType::U32)?;
+    let max_seqlen_k = context_lens.max_all()?.to_scalar::<u32>()? as usize;
+    // cumsum is implemented via a triangular matmul, which CUDA only supports
+    // for floating-point dtypes; the context lengths are small integers, so an
+    // f32 cumulative sum is exact before casting back to u32.
+    let cum_k = context_lens
+        .to_dtype(DType::F32)?
+        .cumsum(0)?
+        .to_dtype(DType::U32)?;
+    let zero = Tensor::from_vec(vec![0u32], (1,), q.device())?;
+    let seqlens_k = Tensor::cat(&[&zero, &cum_k], 0)?;
+
+    Ok((q, seqlens_q, seqlens_k, block_table.clone(), max_seqlen_k, page_block_size))
+}
+
+fn num_splits_heuristic(
+    batch_nheads_mblocks: i32,
+    num_sms: i32,
+    num_n_blocks: i32,
+    max_splits_input: i32,
+) -> i32 {
+    if batch_nheads_mblocks as f32 >= 0.8 * num_sms as f32 {
+        return 1;
+    }
+    let max_splits = max_splits_input.min(num_sms).min(num_n_blocks);
+    let mut max_efficiency = 0.0f32;
+    let mut efficiency = Vec::with_capacity(max_splits as usize);
+    let ceildiv = |a: i32, b: i32| (a + b - 1) / b;
+    let is_split_eligible = |num_splits: i32| {
+        num_splits == 1 || ceildiv(num_n_blocks, num_splits) != ceildiv(num_n_blocks, num_splits - 1)
+    };
+    for num_splits in 1..=max_splits {
+        if !is_split_eligible(num_splits) {
+            efficiency.push(0.0);
+        } else {
+            let n_waves = (batch_nheads_mblocks * num_splits) as f32 / num_sms as f32;
+            let eff = n_waves / n_waves.ceil();
+            if eff > max_efficiency {
+                max_efficiency = eff;
+            }
+            efficiency.push(eff);
+        }
+    }
+    for num_splits in 1..=max_splits {
+        if !is_split_eligible(num_splits) {
+            continue;
+        }
+        if efficiency[(num_splits - 1) as usize] >= 0.85 * max_efficiency {
+            return num_splits;
+        }
+    }
+    1
+}
+
+/// Choose the number of split-KV partitions for a decode step, given the
+/// batch, head count and SM count of the device.
+pub fn get_num_splits(
+    batch_size: usize,
+    num_heads: usize,
+    head_size: usize,
+    max_seqlen_k: usize,
+    max_seqlen_q: usize,
+    num_sm: usize,
+) -> usize {
+    let block_n = if head_size <= 64 {
+        256
+    } else if head_size <= 128 {
+        128
+    } else {
+        64
+    };
+    let num_n_blocks = max_seqlen_k.div_ceil(block_n);
+    let num_m_blocks = max_seqlen_q.div_ceil(64);
+    let num_splits = num_splits_heuristic(
+        (batch_size * num_heads * num_m_blocks) as i32,
+        (num_sm * 2) as i32,
+        num_n_blocks as i32,
+        128,
+    );
+    assert!(num_splits <= 128, "num_splits > 128 not supported");
+    num_splits as usize
+}
+
+/// Paged variant of [`get_num_splits`]: the paged split-KV kernel uses a fixed
+/// 32-token key tile (so a tile never straddles two pages), unlike the
+/// non-paged kernel's head-size-dependent tile.
+pub fn get_num_splits_paged(
+    batch_size: usize,
+    num_heads: usize,
+    max_seqlen_k: usize,
+    max_seqlen_q: usize,
+    num_sm: usize,
+) -> usize {
+    const BLOCK_N: usize = 32;
+    let num_n_blocks = max_seqlen_k.div_ceil(BLOCK_N);
+    let num_m_blocks = max_seqlen_q.div_ceil(64);
+    let num_splits = num_splits_heuristic(
+        (batch_size * num_heads * num_m_blocks) as i32,
+        (num_sm * 2) as i32,
+        num_n_blocks as i32,
+        128,
+    );
+    assert!(num_splits <= 128, "num_splits > 128 not supported");
+    num_splits as usize
+}
+
+/// Query the number of streaming multiprocessors on the device, cached.
+pub fn get_multiprocessor_count(device: &candle::CudaDevice) -> Result<i32> {
+    use candle::cuda_backend::cudarc::driver::{result, sys};
+    // Same device-info pattern as candle-core's fast_mmq: resolve the raw
+    // CUdevice from the stream's context and query the attribute.
+    let cu_device = device.cuda_stream().context().cu_device();
+    let nsm = unsafe {
+        result::device::get_attribute(
+            cu_device,
+            sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
+        )
+    };
+    Ok(nsm.unwrap_or(1))
+}
+
+fn flash_attn_with_kvcache_impl(
+    q: &Tensor,
+    k_cache: &Tensor,
+    v_cache: &Tensor,
+    context_lens: &Tensor,
+    block_table: &Tensor,
+    softmax_scale: f32,
+    window_size_left: Option<usize>,
+    window_size_right: Option<usize>,
+    softcap: Option<f32>,
+) -> Result<Tensor> {
+    let (batch, seqlen_q, num_heads, _) = q.dims4()?;
+    let (q, seqlens_q, seqlens_k, block_table, max_seqlen_k, page_block_size) =
+        kvcache_to_varlen(q, k_cache, v_cache, context_lens, block_table)?;
+
+    // Choose the number of split-KV partitions for the decode step. This is a
+    // performance heuristic: it only helps when the batch is small relative to
+    // the device's SM count and the context is long.
+    let num_splits = if q.device().is_cuda() {
+        let dev = q.device().as_cuda_device()?;
+        let num_sm = get_multiprocessor_count(dev)? as usize;
+        Some(get_num_splits_paged(
+            batch,
+            num_heads,
+            max_seqlen_k,
+            seqlen_q,
+            num_sm,
+        ))
+    } else {
+        None
+    };
+
+    let op = FlashAttnVarLen {
+        softmax_scale,
+        max_seqlen_q: seqlen_q,
+        max_seqlen_k,
+        seqlens_q,
+        seqlens_k,
+        block_table: Some(block_table),
+        mm_prefix_ranges: None,
+        page_block_size: Some(page_block_size),
+        alibi_slopes: None,
+        window_size_left,
+        window_size_right,
+        softcap,
+        num_splits,
+    };
+    let out = q.apply_op3(k_cache, v_cache, op)?;
+    let (_, out_heads, out_dim) = out.dims3()?;
+    out.reshape((batch, seqlen_q, out_heads, out_dim))
+}
+
+/// Flash-attention decode over a paged key/value cache.
+///
+/// `q` has shape `(batch, seqlen_q, num_heads, head_size)` and
+/// `k_cache` / `v_cache` are paged pools of shape
+/// `(num_pages, page_block_size, num_kv_heads, head_size)`. `context_lens`
+/// holds the number of valid key/value tokens per sequence and `block_table`
+/// maps each sequence to its pages. This is a convenience wrapper over the
+/// paged variable-length kernel.
+pub fn flash_attn_with_kvcache(
+    q: &Tensor,
+    k_cache: &Tensor,
+    v_cache: &Tensor,
+    context_lens: &Tensor,
+    block_table: &Tensor,
+    softmax_scale: f32,
+) -> Result<Tensor> {
+    // Causal decode: the query only attends to keys at or before its position.
+    flash_attn_with_kvcache_impl(
+        q,
+        k_cache,
+        v_cache,
+        context_lens,
+        block_table,
+        softmax_scale,
+        None,
+        Some(0),
+        None,
+    )
+}
+
+/// Windowed, optionally soft-capped variant of [`flash_attn_with_kvcache`].
+#[allow(clippy::too_many_arguments)]
+pub fn flash_attn_with_kvcache_windowed_softcap(
+    q: &Tensor,
+    k_cache: &Tensor,
+    v_cache: &Tensor,
+    context_lens: &Tensor,
+    block_table: &Tensor,
+    softmax_scale: f32,
+    softcap: Option<f32>,
+    window_size_left: Option<usize>,
+    window_size_right: Option<usize>,
+) -> Result<Tensor> {
+    flash_attn_with_kvcache_impl(
+        q,
+        k_cache,
+        v_cache,
+        context_lens,
+        block_table,
+        softmax_scale,
+        window_size_left,
+        window_size_right,
+        softcap,
+    )
 }

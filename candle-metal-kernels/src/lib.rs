@@ -2380,22 +2380,16 @@ pub fn quantized_mv_geometry(
             let align = 4;
             (nth0, nth1, align)
         }
-        GgmlDType::IQ2_XXS | GgmlDType::IQ2_XS | GgmlDType::IQ3_XXS | GgmlDType::IQ4_XS => {
-            let nth0 = 2;
-            let nth1 = 32;
-            let align = 4;
-            (nth0, nth1, align)
-        }
-        GgmlDType::IQ1_S
-        | GgmlDType::IQ4_NL
+        // Two SIMD groups per threadgroup. IQ1/2/3 write N_DST (4)
+        // rows per SIMD group, while the IQ4 kernels write two each.
+        GgmlDType::IQ2_XXS
+        | GgmlDType::IQ2_XS
+        | GgmlDType::IQ3_XXS
+        | GgmlDType::IQ1_S
         | GgmlDType::IQ3_S
         | GgmlDType::IQ2_S
-        | GgmlDType::IQ1_M => {
-            let nth0 = 2;
-            let nth1 = 32;
-            let align = 4;
-            (nth0, nth1, align)
-        }
+        | GgmlDType::IQ1_M => (2, 32, 8),
+        GgmlDType::IQ4_NL | GgmlDType::IQ4_XS => (2, 32, 4),
         GgmlDType::Q6K => {
             // Two SIMD groups, two output rows per group; matches llama.cpp.
             let nth0 = 64;

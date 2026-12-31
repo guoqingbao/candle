@@ -62,7 +62,7 @@ fn unpack(dtype: GgmlDType, b: &[u8], i: usize) -> f32 {
         }
         NVFP4 => {
             let e = b[i / 16];
-            let d = if e == 127 { 0. } else { e4m3(e) * 0.5 };
+            let d = if e & 127 == 127 { 0. } else { e4m3(e) * 0.5 };
             d * FP4[(b[4 + i / 16 * 8 + i % 8] >> (i / 8 % 2 * 4) & 15) as usize]
         }
         F8_E4M3 => {
@@ -109,7 +109,10 @@ macro_rules! packed {
             }
 
             fn vec_dot_unopt(n: usize, xs: &[Self], ys: &[f32]) -> Result<f32> {
-                if n % $lanes != 0 || n / $lanes > xs.len() || n > ys.len() {
+                if !n.is_multiple_of(Self::BLCK_SIZE)
+                    || n / Self::BLCK_SIZE > xs.len()
+                    || n > ys.len()
+                {
                     crate::bail!("invalid {:?} dot length", Self::DTYPE)
                 }
                 let mut sum = 0.;
@@ -207,6 +210,11 @@ mod tests {
                 }
             }
         }
+        let mut nvfp4_nan = vec![0x11u8; 36];
+        nvfp4_nan[..4].copy_from_slice(&[127, 255, 127, 255]);
+        let w = qtensor_from_ggml(NVFP4, &nvfp4_nan, vec![1, 64], &Device::Cpu)?;
+        let v = w.dequantize(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+        assert!(v.iter().all(|&x| x == 0.));
         Ok(())
     }
 }

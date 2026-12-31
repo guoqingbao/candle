@@ -1158,6 +1158,9 @@ DEQUANTIZE(q8_0)
 
 template <int qk, int qr, dequantize_kernel_t dequantize_kernel>
 static __device__ void dequantize_mul_mat_vec(const void * __restrict__ vx, const dfloat * __restrict__ y, float * __restrict__ dst, const int ncols, const int nrows) {
+    // Batched launch: gridDim.y = rows of y, each laid out [ncols]; dst is [gridDim.y, nrows].
+    y += blockIdx.y * ncols;
+    dst += blockIdx.y * nrows;
     // qk = quantized weights per x block
     // qr = number of quantized weights per data value in x block
     const int row = blockIdx.x*blockDim.y + threadIdx.y;
@@ -1244,6 +1247,8 @@ extern "C" __global__ void dequantize_mul_mat_vec_q8_0_cuda(const void * vx, con
 }
 
 extern "C" __global__ void dequantize_mul_mat_vec_q2_k(const void * __restrict__ vx, const float * __restrict__ yy, float * __restrict__ dst, const int ncols, int nrows) {
+    yy += blockIdx.y * ncols;
+    dst += blockIdx.y * nrows;
 
     static_assert(16%K_QUANTS_PER_ITERATION == 0, "16 must be divisible by K_QUANTS_PER_ITERATION");
 
@@ -1350,6 +1355,8 @@ extern "C" __global__ void dequantize_mul_mat_vec_q2_k(const void * __restrict__
 }
 
 extern "C" __global__ void dequantize_mul_mat_vec_q3_k(const void * __restrict__ vx, const float * __restrict__ yy, float * __restrict__ dst, const int ncols, int nrows) {
+    yy += blockIdx.y * ncols;
+    dst += blockIdx.y * nrows;
 
     const int row = blockIdx.x*blockDim.y + threadIdx.y;
     if (row > nrows) return;
@@ -1454,6 +1461,8 @@ extern "C" __global__ void dequantize_mul_mat_vec_q3_k(const void * __restrict__
 }
 
 extern "C" __global__ void dequantize_mul_mat_vec_q4_k(const void * __restrict__ vx, const float * __restrict__ yy, float * __restrict__ dst, const int ncols, int nrows) {
+    yy += blockIdx.y * ncols;
+    dst += blockIdx.y * nrows;
 
     const int row = blockIdx.x*blockDim.y + threadIdx.y;
     if (row > nrows) return;
@@ -1706,6 +1715,8 @@ extern "C" __global__ void dequantize_mul_mat_vec_q5_k(const void * __restrict__
 }
 
 extern "C" __global__ void dequantize_mul_mat_vec_q6_k(const void * __restrict__ vx, const float * __restrict__ yy, float * __restrict__ dst, const int ncols, int nrows) {
+    yy += blockIdx.y * ncols;
+    dst += blockIdx.y * nrows;
 
     static_assert(16%K_QUANTS_PER_ITERATION == 0, "16 must be divisible by K_QUANTS_PER_ITERATION");
 
@@ -1814,6 +1825,197 @@ extern "C" __global__ void dequantize_mul_mat_vec_q6_k(const void * __restrict__
         dst[row] = tmp;
     }
 }
+
+
+// Batched DMMV with weight reuse: each thread decodes its slice of a weight
+// block once and applies it to up to DMMV_MAX_NB activation rows (y is
+// [nb, ncols], dst is [nb, nrows]). Per row the float operations run in the
+// same order as the single-row kernels above, so each output equals what a
+// single-row launch computes for that row.
+#define DMMV_MAX_NB 8
+
+template <int qk, int qr, dequantize_kernel_t dequantize_kernel>
+static __device__ void dequantize_mul_mat_vec_nb(const void * __restrict__ vx, const dfloat * __restrict__ y, float * __restrict__ dst, const int ncols, const int nrows, const int nb) {
+    const int row = blockIdx.x*blockDim.y + threadIdx.y;
+    if (row >= nrows) {
+        return;
+    }
+    const int tid = threadIdx.x;
+    const int iter_stride = 2*GGML_CUDA_DMMV_X;
+    const int vals_per_iter = iter_stride / WARP_SIZE;
+    const int y_offset = qr == 1 ? 1 : qk/2;
+
+    float tmp[DMMV_MAX_NB];
+#pragma unroll
+    for (int r = 0; r < DMMV_MAX_NB; ++r) tmp[r] = 0.0f;
+
+    for (int i = 0; i < ncols; i += iter_stride) {
+        const int col = i + vals_per_iter*tid;
+        const int ib = (row*ncols + col)/qk;
+        const int iqs = (col%qk)/qr;
+        const int iybs = col - col%qk;
+#pragma unroll
+        for (int j = 0; j < vals_per_iter; j += 2) {
+            dfloat2 v;
+            dequantize_kernel(vx, ib, iqs + j/qr, v);
+#pragma unroll
+            for (int r = 0; r < DMMV_MAX_NB; ++r) {
+                if (r < nb) {
+                    const dfloat * yr = y + r*ncols;
+                    tmp[r] += v.x * yr[iybs + iqs + j/qr + 0];
+                    tmp[r] += v.y * yr[iybs + iqs + j/qr + y_offset];
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < DMMV_MAX_NB; ++r) {
+        if (r < nb) {
+#pragma unroll
+            for (int mask = 16; mask > 0; mask >>= 1) {
+                tmp[r] += __shfl_xor_sync(0xffffffff, tmp[r], mask, 32);
+            }
+            if (tid == 0) {
+                dst[r*nrows + row] = tmp[r];
+            }
+        }
+    }
+}
+
+extern "C" __global__ void dequantize_mul_mat_vec_q8_0_nb(const void * vx, const dfloat * y, float * dst, const int ncols, const int nrows, const int nb) {
+    dequantize_mul_mat_vec_nb<QK8_0, QR8_0, dequantize_q8_0>(vx, y, dst, ncols, nrows, nb);
+}
+
+#if QK_K == 256 && K_QUANTS_PER_ITERATION == 2
+extern "C" __global__ void dequantize_mul_mat_vec_q4_k_nb(const void * __restrict__ vx, const float * __restrict__ yy, float * __restrict__ dst, const int ncols, int nrows, const int nb) {
+    const int row = blockIdx.x*blockDim.y + threadIdx.y;
+    if (row >= nrows) return;
+    const int num_blocks_per_row = ncols / QK_K;
+    const block_q4_K * x = (const block_q4_K *)vx + row*num_blocks_per_row;
+
+    const uint16_t kmask1 = 0x3f3f;
+    const uint16_t kmask2 = 0x0f0f;
+    const uint16_t kmask3 = 0xc0c0;
+    const int tid = threadIdx.x/K_QUANTS_PER_ITERATION;
+    const int ix  = threadIdx.x%K_QUANTS_PER_ITERATION;
+    const int step = 8/K_QUANTS_PER_ITERATION;
+    const int il  = tid/step;
+    const int ir  = tid - step*il;
+    const int n   = 2 * K_QUANTS_PER_ITERATION;
+    const int im = il/2;
+    const int in = il%2;
+    const int l0 = n*(2*ir + in);
+    const int q_offset = 32*im + l0;
+    const int y_offset = 64*im + l0;
+
+    uint16_t aux[4];
+    const uint8_t * sc = (const uint8_t *)aux;
+    uint32_t q32[4];
+    const uint8_t * q4 = (const uint8_t *)q32;
+
+    float tmp[DMMV_MAX_NB];
+#pragma unroll
+    for (int r = 0; r < DMMV_MAX_NB; ++r) tmp[r] = 0.0f;
+
+    for (int i = ix; i < num_blocks_per_row; i += K_QUANTS_PER_ITERATION) {
+        const float dall = __low2half(x[i].dm);
+        const float dmin = __high2half(x[i].dm);
+
+        const uint16_t * a = (const uint16_t *)x[i].scales;
+        aux[0] = a[im+0] & kmask1;
+        aux[1] = a[im+2] & kmask1;
+        aux[2] = ((a[im+4] >> 0) & kmask2) | ((a[im+0] & kmask3) >> 2);
+        aux[3] = ((a[im+4] >> 4) & kmask2) | ((a[im+2] & kmask3) >> 2);
+
+        const uint32_t * q1 = (const uint32_t *)(x[i].qs + q_offset);
+        const uint32_t * q2 = q1 + 16;
+        q32[0] = q1[0] & 0x0f0f0f0f;
+        q32[1] = q1[0] & 0xf0f0f0f0;
+        q32[2] = q2[0] & 0x0f0f0f0f;
+        q32[3] = q2[0] & 0xf0f0f0f0;
+
+#pragma unroll
+        for (int r = 0; r < DMMV_MAX_NB; ++r) {
+            if (r < nb) {
+                const float * y1 = yy + r*ncols + i*QK_K + y_offset;
+                const float * y2 = y1 + 128;
+                float4 s = {0.f, 0.f, 0.f, 0.f};
+                float smin = 0;
+                for (int l = 0; l < 4; ++l) {
+                    s.x += y1[l] * q4[l+0]; s.y += y1[l+32] * q4[l+ 4];
+                    s.z += y2[l] * q4[l+8]; s.w += y2[l+32] * q4[l+12];
+                    smin += y1[l] * sc[2] + y1[l+32] * sc[3] + y2[l] * sc[6] + y2[l+32] * sc[7];
+                }
+                tmp[r] += dall * (s.x * sc[0] + s.y * sc[1] * 1.f/16.f + s.z * sc[4] + s.w * sc[5] * 1.f/16.f) - dmin * smin;
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < DMMV_MAX_NB; ++r) {
+        if (r < nb) {
+#pragma unroll
+            for (int mask = 16; mask > 0; mask >>= 1) {
+                tmp[r] += __shfl_xor_sync(0xffffffff, tmp[r], mask, 32);
+            }
+            if (tid == 0) dst[r*nrows + row] = tmp[r];
+        }
+    }
+}
+
+extern "C" __global__ void dequantize_mul_mat_vec_q6_k_nb(const void * __restrict__ vx, const float * __restrict__ yy, float * __restrict__ dst, const int ncols, int nrows, const int nb) {
+    const int row = blockIdx.x*blockDim.y + threadIdx.y;
+    if (row >= nrows) return;
+    const int num_blocks_per_row = ncols / QK_K;
+    const block_q6_K * x = (const block_q6_K *)vx + row*num_blocks_per_row;
+
+    const int tid = threadIdx.x/K_QUANTS_PER_ITERATION;
+    const int ix  = threadIdx.x%K_QUANTS_PER_ITERATION;
+    const int step = 16/K_QUANTS_PER_ITERATION;
+    const int im = tid/step;
+    const int in = tid - step*im;
+    const int l0 = 4 * in;
+    const int is = in / 4;
+    const int ql_offset = 64*im + l0;
+    const int qh_offset = 32*im + l0;
+    const int s_offset  =  8*im + is;
+    const int y_offset = 128*im + l0;
+
+    float tmp[DMMV_MAX_NB];
+#pragma unroll
+    for (int r = 0; r < DMMV_MAX_NB; ++r) tmp[r] = 0.0f;
+
+    for (int i = ix; i < num_blocks_per_row; i += K_QUANTS_PER_ITERATION) {
+        const uint8_t * ql = x[i].ql + ql_offset;
+        const uint8_t * qh = x[i].qh + qh_offset;
+        const int8_t  * s  = x[i].scales + s_offset;
+        const float d = x[i].d;
+#pragma unroll
+        for (int r = 0; r < DMMV_MAX_NB; ++r) {
+            if (r < nb) {
+                const float * y = yy + r*ncols + i * QK_K + y_offset;
+                float sum = 0;
+                for (int l = 0; l < 4; ++l) {
+                    sum += y[l+ 0] * s[0] * d * ((int8_t)((ql[l+ 0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32)
+                         + y[l+32] * s[2] * d * ((int8_t)((ql[l+32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32)
+                         + y[l+64] * s[4] * d * ((int8_t)((ql[l+ 0]  >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32)
+                         + y[l+96] * s[6] * d * ((int8_t)((ql[l+32]  >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32);
+                }
+                tmp[r] += sum;
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < DMMV_MAX_NB; ++r) {
+        if (r < nb) {
+#pragma unroll
+            for (int mask = 16; mask > 0; mask >>= 1) {
+                tmp[r] += __shfl_xor_sync(0xffffffff, tmp[r], mask, 32);
+            }
+            if (tid == 0) dst[r*nrows + row] = tmp[r];
+        }
+    }
+}
+#endif
 
 // VDR = vec dot ratio, how many contiguous integers each thread processes when the vec dot kernel is called
 // MMVQ = mul_mat_vec_q, MMQ = mul_mat_q
@@ -3367,6 +3569,110 @@ extern "C" __global__ void mul_mat_vec_q6_K_q8_1_cuda8(
     mul_mat_vec_q<8, QK_K, QI6_K, block_q6_K, VDR_Q6_K_Q8_1_MMVQ, vec_dot_q6_K_q8_1>
         (vx, vy, dst, ncols_x, nrows_x, nrows_y, nrows_dst);
 }
+
+// Fused SwiGLU matvec: dst = silu(gate·y) * (up·y), both weight matrices
+// walked in lockstep over one shared quantized-activation buffer, SiLU and
+// the elementwise product applied in the epilogue. Same launch geometry and
+// tuning parameters as mul_mat_vec_q (which is at parity with upstream
+// llama.cpp's mmvq for these shapes; llama.cpp ships the same fusion as
+// mmvq's `has_fusion` path). Replaces, per FFN call: one activation
+// quantization, one kernel launch, the separate SiLU and mul kernels, and
+// one intermediate-activation round trip.
+template <int ncols_y, int qk, int qi, typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda>
+static __device__ void mul_mat_vec_q_glu(
+    const void * __restrict__ vgate, const void * __restrict__ vup,
+    const void * __restrict__ vy, float * __restrict__ dst,
+    const int ncols_x, const int nrows_x, const int nrows_y, const int nrows_dst) {
+
+    constexpr int nwarps              = ncols_y <= 4 ? 4 : 2;
+    constexpr int rows_per_cuda_block = ncols_y == 1 ? 1 : 2;
+
+    const     int tid = WARP_SIZE*threadIdx.y + threadIdx.x;
+    const     int row0 = rows_per_cuda_block*blockIdx.x;
+    const     int blocks_per_row_x = ncols_x / qk;
+    const     int blocks_per_col_y = nrows_y / QK8_1;
+    constexpr int blocks_per_iter = vdr * nwarps*WARP_SIZE / qi;
+
+    float tmp_g[ncols_y][rows_per_cuda_block] = {0.0f};
+    float tmp_u[ncols_y][rows_per_cuda_block] = {0.0f};
+
+    const block_q_t  * xg = (const block_q_t  *) vgate;
+    const block_q_t  * xu = (const block_q_t  *) vup;
+    const block_q8_1 * y  = (const block_q8_1 *) vy;
+
+    for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+        const int kby = kbx * (qk/QK8_1); // y block index that aligns with kbx
+        const int kqs = vdr * (tid % (qi/vdr));
+
+#pragma unroll
+        for (int j = 0; j < ncols_y; ++j) {
+#pragma unroll
+            for (int i = 0; i < rows_per_cuda_block; ++i) {
+                tmp_g[j][i] += vec_dot_q_cuda(
+                    &xg[kbx + (row0 + i)*blocks_per_row_x], &y[j*blocks_per_col_y + kby], kqs);
+                tmp_u[j][i] += vec_dot_q_cuda(
+                    &xu[kbx + (row0 + i)*blocks_per_row_x], &y[j*blocks_per_col_y + kby], kqs);
+            }
+        }
+    }
+
+    __shared__ float smem_g[nwarps-1 > 0 ? nwarps-1 : 1][ncols_y][rows_per_cuda_block][WARP_SIZE];
+    __shared__ float smem_u[nwarps-1 > 0 ? nwarps-1 : 1][ncols_y][rows_per_cuda_block][WARP_SIZE];
+    if (threadIdx.y > 0) {
+#pragma unroll
+        for (int j = 0; j < ncols_y; ++j) {
+#pragma unroll
+            for (int i = 0; i < rows_per_cuda_block; ++i) {
+                smem_g[threadIdx.y-1][j][i][threadIdx.x] = tmp_g[j][i];
+                smem_u[threadIdx.y-1][j][i][threadIdx.x] = tmp_u[j][i];
+            }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) {
+        return;
+    }
+
+#pragma unroll
+    for (int j = 0; j < ncols_y; ++j) {
+#pragma unroll
+        for (int i = 0; i < rows_per_cuda_block; ++i) {
+#pragma unroll
+            for (int l = 0; l < nwarps-1; ++l) {
+                tmp_g[j][i] += smem_g[l][j][i][threadIdx.x];
+                tmp_u[j][i] += smem_u[l][j][i][threadIdx.x];
+            }
+            tmp_g[j][i] = warp_reduce_sum(tmp_g[j][i]);
+            tmp_u[j][i] = warp_reduce_sum(tmp_u[j][i]);
+        }
+
+        if (threadIdx.x < rows_per_cuda_block) {
+            const float g = tmp_g[j][threadIdx.x];
+            const float u = tmp_u[j][threadIdx.x];
+            const float silu_g = g / (1.0f + __expf(-g));
+            dst[j*nrows_dst + row0 + threadIdx.x] = silu_g * u;
+        }
+    }
+}
+
+#define MMVQ_GLU_Q4K_ENTRY(N) \
+extern "C" __global__ void mul_mat_vec_q4_K_q8_1_glu_cuda##N( \
+    const void * vgate, const void * vup, const void * vy, float * dst, \
+    const int ncols_x, const int nrows_x, const int nrows_y, const int nrows_dst) { \
+    mul_mat_vec_q_glu<N, QK_K, QI4_K, block_q4_K, VDR_Q4_K_Q8_1_MMVQ, vec_dot_q4_K_q8_1> \
+        (vgate, vup, vy, dst, ncols_x, nrows_x, nrows_y, nrows_dst); \
+}
+
+MMVQ_GLU_Q4K_ENTRY(1)
+MMVQ_GLU_Q4K_ENTRY(2)
+MMVQ_GLU_Q4K_ENTRY(3)
+MMVQ_GLU_Q4K_ENTRY(4)
+MMVQ_GLU_Q4K_ENTRY(5)
+MMVQ_GLU_Q4K_ENTRY(6)
+MMVQ_GLU_Q4K_ENTRY(7)
+MMVQ_GLU_Q4K_ENTRY(8)
+
+#undef MMVQ_GLU_Q4K_ENTRY
 
 extern "C" __global__ void quantize_q8_1(const float * __restrict__ x, void * __restrict__ vy, const int kx, const int kx_padded) {
     const int ix = blockDim.x*blockIdx.x + threadIdx.x;

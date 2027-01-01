@@ -652,6 +652,14 @@ impl QCudaStorage {
             GgmlDType::F32 => deq::<f32>(&buffer, block_len, &mut out)?,
             GgmlDType::F16 => deq::<half::f16>(&buffer, block_len, &mut out)?,
             GgmlDType::BF16 => deq::<half::bf16>(&buffer, block_len, &mut out)?,
+            GgmlDType::TQ1_0 => deq::<super::BlockTQ10>(&buffer, block_len, &mut out)?,
+            GgmlDType::TQ2_0 => deq::<super::BlockTQ20>(&buffer, block_len, &mut out)?,
+            GgmlDType::MXFP4 => deq::<super::BlockMXFP4>(&buffer, block_len, &mut out)?,
+            GgmlDType::NVFP4 => deq::<super::BlockNVFP4>(&buffer, block_len, &mut out)?,
+            GgmlDType::Q1_0 => deq::<super::BlockQ10>(&buffer, block_len, &mut out)?,
+            GgmlDType::Q2_0 => deq::<super::BlockQ20>(&buffer, block_len, &mut out)?,
+            GgmlDType::F8_E4M3 => deq::<super::BlockF8E4M3>(&buffer, block_len, &mut out)?,
+            GgmlDType::PTQ1_0 => deq::<super::BlockPTQ10>(&buffer, block_len, &mut out)?,
             GgmlDType::Q4_0 => deq::<crate::quantized::BlockQ4_0>(&buffer, block_len, &mut out)?,
             GgmlDType::Q4_1 => deq::<crate::quantized::BlockQ4_1>(&buffer, block_len, &mut out)?,
             GgmlDType::Q5_0 => deq::<crate::quantized::BlockQ5_0>(&buffer, block_len, &mut out)?,
@@ -732,6 +740,9 @@ impl QCudaStorage {
         storage: &CudaStorage,
         layout: &crate::Layout,
     ) -> Result<(CudaStorage, crate::Shape)> {
+        if self.dtype.is_extended_gguf() {
+            crate::bail!("no built-in CUDA matmul for {:?}", self.dtype);
+        }
         let is_iq = matches!(
             self.dtype,
             GgmlDType::IQ2_XXS
@@ -960,6 +971,9 @@ impl QCudaStorage {
         ids: &CudaStorage, //[batch, topk]
         ids_l: &crate::Layout,
     ) -> Result<(CudaStorage, crate::Shape)> {
+        if self.dtype.is_extended_gguf() {
+            crate::bail!("no built-in CUDA matmul for {:?}", self.dtype);
+        }
         if matches!(
             self.dtype(),
             GgmlDType::Q8_0

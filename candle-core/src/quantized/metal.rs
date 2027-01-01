@@ -118,6 +118,38 @@ impl QMetalStorage {
                 let vec: Vec<half::bf16> = read_to_vec(&buffer, block_len);
                 half::bf16::to_float(&vec, &mut out)?;
             }
+            GgmlDType::TQ1_0 => {
+                let vec: Vec<super::BlockTQ10> = read_to_vec(&buffer, block_len);
+                super::BlockTQ10::to_float(&vec, &mut out)?;
+            }
+            GgmlDType::TQ2_0 => {
+                let vec: Vec<super::BlockTQ20> = read_to_vec(&buffer, block_len);
+                super::BlockTQ20::to_float(&vec, &mut out)?;
+            }
+            GgmlDType::MXFP4 => {
+                let vec: Vec<super::BlockMXFP4> = read_to_vec(&buffer, block_len);
+                super::BlockMXFP4::to_float(&vec, &mut out)?;
+            }
+            GgmlDType::NVFP4 => {
+                let vec: Vec<super::BlockNVFP4> = read_to_vec(&buffer, block_len);
+                super::BlockNVFP4::to_float(&vec, &mut out)?;
+            }
+            GgmlDType::Q1_0 => {
+                let vec: Vec<super::BlockQ10> = read_to_vec(&buffer, block_len);
+                super::BlockQ10::to_float(&vec, &mut out)?;
+            }
+            GgmlDType::Q2_0 => {
+                let vec: Vec<super::BlockQ20> = read_to_vec(&buffer, block_len);
+                super::BlockQ20::to_float(&vec, &mut out)?;
+            }
+            GgmlDType::F8_E4M3 => {
+                let vec: Vec<super::BlockF8E4M3> = read_to_vec(&buffer, block_len);
+                super::BlockF8E4M3::to_float(&vec, &mut out)?;
+            }
+            GgmlDType::PTQ1_0 => {
+                let vec: Vec<super::BlockPTQ10> = read_to_vec(&buffer, block_len);
+                super::BlockPTQ10::to_float(&vec, &mut out)?;
+            }
             GgmlDType::Q4_0 => {
                 let vec: Vec<crate::quantized::BlockQ4_0> = read_to_vec(&buffer, block_len);
                 crate::quantized::BlockQ4_0::to_float(&vec, &mut out)?;
@@ -288,7 +320,7 @@ impl QMetalStorage {
                 device.device(),
                 &command_buffer,
                 device.kernels(),
-                self.dtype.into(),
+                self.dtype.try_into()?,
                 (1, rows, n, k),
                 storage.buffer(),
                 (layout.start_offset() + batch_id * k) * storage.dtype().size_in_bytes(),
@@ -367,7 +399,7 @@ impl QMetalStorage {
             device.device(),
             &command_buffer,
             device.kernels(),
-            self.dtype.into(),
+            self.dtype.try_into()?,
             &w,
             &ws,
             &self.buffer,
@@ -424,9 +456,10 @@ fn read_to_vec<T: Clone>(buffer: &Buffer, n: usize) -> Vec<T> {
     slice.to_vec()
 }
 
-impl From<GgmlDType> for candle_metal_kernels::GgmlDType {
-    fn from(value: GgmlDType) -> Self {
-        match value {
+impl TryFrom<GgmlDType> for candle_metal_kernels::GgmlDType {
+    type Error = crate::Error;
+    fn try_from(value: GgmlDType) -> Result<Self> {
+        Ok(match value {
             GgmlDType::Q4_0 => candle_metal_kernels::GgmlDType::Q4_0,
             GgmlDType::Q4_1 => candle_metal_kernels::GgmlDType::Q4_1,
             GgmlDType::Q5_0 => candle_metal_kernels::GgmlDType::Q5_0,
@@ -451,6 +484,7 @@ impl From<GgmlDType> for candle_metal_kernels::GgmlDType {
             GgmlDType::IQ3_S => candle_metal_kernels::GgmlDType::IQ3_S,
             GgmlDType::IQ2_S => candle_metal_kernels::GgmlDType::IQ2_S,
             GgmlDType::IQ1_M => candle_metal_kernels::GgmlDType::IQ1_M,
-        }
+            _ => crate::bail!("no built-in Metal matmul for {value:?}"),
+        })
     }
 }

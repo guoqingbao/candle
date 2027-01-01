@@ -5,6 +5,8 @@ use std::borrow::Cow;
 
 #[cfg(target_feature = "avx")]
 pub mod avx;
+mod extended;
+use extended::*;
 mod dummy_cuda;
 mod dummy_metal;
 pub mod ggml_file;
@@ -165,9 +167,32 @@ pub enum GgmlDType {
     IQ2_S,
     IQ4_XS,
     IQ1_M,
+    TQ1_0,
+    TQ2_0,
+    MXFP4,
+    NVFP4,
+    Q1_0,
+    Q2_0,
+    F8_E4M3,
+    PTQ1_0,
 }
 
 impl GgmlDType {
+    /// GGUF inference formats whose packed device kernels are supplied by the caller.
+    pub fn is_extended_gguf(self) -> bool {
+        matches!(
+            self,
+            Self::TQ1_0
+                | Self::TQ2_0
+                | Self::MXFP4
+                | Self::NVFP4
+                | Self::Q1_0
+                | Self::Q2_0
+                | Self::F8_E4M3
+                | Self::PTQ1_0
+        )
+    }
+
     pub(crate) fn from_u32(u: u32) -> Result<Self> {
         let dtype = match u {
             0 => Self::F32,
@@ -193,6 +218,14 @@ impl GgmlDType {
             22 => Self::IQ2_S,
             23 => Self::IQ4_XS,
             29 => Self::IQ1_M,
+            34 => Self::TQ1_0,
+            35 => Self::TQ2_0,
+            39 => Self::MXFP4,
+            40 => Self::NVFP4,
+            41 => Self::Q1_0,
+            42 => Self::Q2_0,
+            43 => Self::F8_E4M3,
+            143 => Self::PTQ1_0,
             // https://github.com/ggerganov/ggml/blob/29d87fc6676e7ed0cdfdec0804b06001d9c2bb44/include/ggml.h#L389
             30 => Self::BF16,
             _ => crate::bail!("unknown dtype for tensor {u}"),
@@ -200,7 +233,7 @@ impl GgmlDType {
         Ok(dtype)
     }
 
-    pub(crate) fn to_u32(self) -> u32 {
+    pub fn to_u32(self) -> u32 {
         match self {
             Self::F32 => 0,
             Self::F16 => 1,
@@ -225,6 +258,14 @@ impl GgmlDType {
             Self::IQ2_S => 22,
             Self::IQ4_XS => 23,
             Self::IQ1_M => 29,
+            Self::TQ1_0 => 34,
+            Self::TQ2_0 => 35,
+            Self::MXFP4 => 39,
+            Self::NVFP4 => 40,
+            Self::Q1_0 => 41,
+            Self::Q2_0 => 42,
+            Self::F8_E4M3 => 43,
+            Self::PTQ1_0 => 143,
             // https://github.com/ggerganov/ggml/blob/29d87fc6676e7ed0cdfdec0804b06001d9c2bb44/include/ggml.h#L389
             Self::BF16 => 30,
         }
@@ -271,6 +312,26 @@ impl GgmlDType {
                 elem_count / BlockIQ4XS::BLCK_SIZE
             ]),
             Self::IQ1_M => Box::new(vec![BlockIQ1M::zeros(); elem_count / BlockIQ1M::BLCK_SIZE]),
+            Self::TQ1_0 => Box::new(vec![BlockTQ10::zeros(); elem_count / BlockTQ10::BLCK_SIZE]),
+            Self::TQ2_0 => Box::new(vec![BlockTQ20::zeros(); elem_count / BlockTQ20::BLCK_SIZE]),
+            Self::MXFP4 => Box::new(vec![
+                BlockMXFP4::zeros();
+                elem_count / BlockMXFP4::BLCK_SIZE
+            ]),
+            Self::NVFP4 => Box::new(vec![
+                BlockNVFP4::zeros();
+                elem_count / BlockNVFP4::BLCK_SIZE
+            ]),
+            Self::Q1_0 => Box::new(vec![BlockQ10::zeros(); elem_count / BlockQ10::BLCK_SIZE]),
+            Self::Q2_0 => Box::new(vec![BlockQ20::zeros(); elem_count / BlockQ20::BLCK_SIZE]),
+            Self::F8_E4M3 => Box::new(vec![
+                BlockF8E4M3::zeros();
+                elem_count / BlockF8E4M3::BLCK_SIZE
+            ]),
+            Self::PTQ1_0 => Box::new(vec![
+                BlockPTQ10::zeros();
+                elem_count / BlockPTQ10::BLCK_SIZE
+            ]),
             Self::BF16 => Box::new(vec![bf16::zeros(); elem_count]),
         }
     }
@@ -302,6 +363,14 @@ impl GgmlDType {
             Self::IQ2_S => std::mem::size_of::<BlockIQ2S>(),
             Self::IQ4_XS => std::mem::size_of::<BlockIQ4XS>(),
             Self::IQ1_M => std::mem::size_of::<BlockIQ1M>(),
+            Self::TQ1_0 => std::mem::size_of::<BlockTQ10>(),
+            Self::TQ2_0 => std::mem::size_of::<BlockTQ20>(),
+            Self::MXFP4 => std::mem::size_of::<BlockMXFP4>(),
+            Self::NVFP4 => std::mem::size_of::<BlockNVFP4>(),
+            Self::Q1_0 => std::mem::size_of::<BlockQ10>(),
+            Self::Q2_0 => std::mem::size_of::<BlockQ20>(),
+            Self::F8_E4M3 => std::mem::size_of::<BlockF8E4M3>(),
+            Self::PTQ1_0 => std::mem::size_of::<BlockPTQ10>(),
         }
     }
 
@@ -331,6 +400,14 @@ impl GgmlDType {
             | Self::IQ4_XS => k_quants::QK_K,
             Self::IQ4_NL => 32,
             Self::IQ1_M => k_quants::QK_K,
+            Self::TQ1_0 => BlockTQ10::BLCK_SIZE,
+            Self::TQ2_0 => BlockTQ20::BLCK_SIZE,
+            Self::MXFP4 => BlockMXFP4::BLCK_SIZE,
+            Self::NVFP4 => BlockNVFP4::BLCK_SIZE,
+            Self::Q1_0 => BlockQ10::BLCK_SIZE,
+            Self::Q2_0 => BlockQ20::BLCK_SIZE,
+            Self::F8_E4M3 => BlockF8E4M3::BLCK_SIZE,
+            Self::PTQ1_0 => BlockPTQ10::BLCK_SIZE,
         }
     }
 }
@@ -634,6 +711,9 @@ impl QTensor {
         // In the CUDA case, we have a specialized kernel as this can be useful for volta
         // architectures. https://github.com/huggingface/candle/issues/2136
         match &self.storage {
+            QStorage::Cuda(_) if self.dtype().is_extended_gguf() => {
+                self.dequantize(device)?.to_dtype(DType::F16)
+            }
             QStorage::Cuda(s) => {
                 let s = s.dequantize_f16(self.shape.elem_count())?;
                 let none = crate::op::BackpropOp::none();
@@ -842,7 +922,8 @@ impl crate::Module for QMatMul {
                 // Metal, and the packed small-M path are unchanged.
                 let k = xs.dims().last().copied().unwrap_or(0);
                 let m = if k == 0 { 0 } else { xs.elem_count() / k };
-                if matches!(t.device(), Device::Cuda(_)) && m >= 64 {
+                if matches!(t.device(), Device::Cuda(_)) && m >= 64 && !t.dtype().is_extended_gguf()
+                {
                     self.forward_via_f16(xs)
                 } else {
                     xs.apply_op1_no_bwd(t.as_ref())

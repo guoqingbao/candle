@@ -1229,3 +1229,38 @@ fn metal_small_batch_matches_full_tile_and_independent_vectors() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(feature = "metal")]
+#[test]
+fn metal_iq_decode_matches_prefill() -> Result<()> {
+    use quantized::{ggml_file::qtensor_from_ggml, GgmlDType::*, QMatMul};
+    let dev = Device::new_metal(0)?;
+    // Leave an incomplete group of output rows in both IQ row layouts.
+    let (n, k) = (13, 1024);
+    let x = Tensor::ones((2, k), DType::F32, &dev)?;
+    for ty in [
+        IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS,
+    ] {
+        let mut packed = vec![0u8; n * k / ty.block_size() * ty.type_size()];
+        for (i, block) in packed.chunks_exact_mut(ty.type_size()).enumerate() {
+            if ty == IQ1_M {
+                // The scale is split across the top nibbles of four u16s.
+                let len = block.len();
+                block[len - 1] = 0x30;
+                block[len - 3] = 0x80;
+            } else {
+                block[..2].copy_from_slice(&[0, 0x34 + (i / (k / ty.block_size()) % 5) as u8]);
+            }
+        }
+        let w = QMatMul::from_qtensor(qtensor_from_ggml(ty, &packed, vec![n, k], &dev)?)?;
+        let reference = w.forward(&x)?.to_vec2::<f32>()?;
+        let decoded = w.forward(&x.narrow(0, 0, 1)?)?.to_vec2::<f32>()?;
+        for (row, (&expected, &actual)) in reference[0].iter().zip(&decoded[0]).enumerate() {
+            assert!(
+                expected.abs() > 0.0 && (expected - actual).abs() <= 0.001 * expected.abs(),
+                "{ty:?} row {row}: prefill {expected}, decode {actual}"
+            );
+        }
+    }
+    Ok(())
+}
